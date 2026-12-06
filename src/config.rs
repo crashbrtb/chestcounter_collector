@@ -94,9 +94,15 @@ pub fn shared_sections() -> Vec<Section> {
                 Field::new("stop_on_error", Bool, "Stop on first error", json!(false),
                            "When enabled, a failing profile stops the entire run. When disabled, the collector logs the \
                             error and continues to the next profile."),
+                Field::new("accounts_mode", Choice, "How accounts run", json!("parallel"),
+                           "parallel = several accounts at once, each in its own Chrome window (see 'Accounts at the \
+                            same time'). serial = one account at a time: all its profiles, then its Chrome is closed \
+                            before the next account's opens, so only one Chrome is open at a time.")
+                    .choices(&["parallel", "serial"]),
                 Field::new("parallel_accounts", Int, "Accounts at the same time", json!(4),
-                           "How many accounts work at once, each in its own Chrome window. The profiles of an account \
-                            are always one after the other. 1 = one account at a time.").range(1.0, 4.0),
+                           "In parallel mode, how many accounts work at once, each in its own Chrome window. The \
+                            profiles of an account are always one after the other. 1 = one account at a time.")
+                    .range(1.0, 4.0),
                 Field::new("retries_per_profile", Int, "Retries per profile", json!(2),
                            "How many times a profile is retried before being considered failed.").range(1.0, 5.0),
                 Field::new("restart_browser_on_failure", Bool, "Restart browser when an account fails", json!(true),

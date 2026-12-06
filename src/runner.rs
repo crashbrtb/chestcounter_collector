@@ -2,7 +2,9 @@
 //! modules that are due.
 //!
 //! Accounts work at the same time, up to `execution.parallel_accounts`, each in its
-//! own Chrome window; the profiles of one account never overlap. Each enabled module
+//! own Chrome window; the profiles of one account never overlap. With
+//! `execution.accounts_mode = serial` they go one at a time instead, and each account's
+//! Chrome is closed before the next one's opens. Each enabled module
 //! is asked whether the profile has what it needs, the schedule says whether it is
 //! due, and the ones left run one after the other with the game on that profile. A
 //! profile with nothing to do is not switched to, and a run with nothing to do does
@@ -341,17 +343,26 @@ impl ModuleRunner {
             .collect();
         let windows: Vec<(AccountConfig, Arc<dyn Window>)> =
             busy.iter().map(|a| ((*a).clone(), self.windows.for_account(a))).collect();
-        let parallel = self.config.get_i64("execution", "parallel_accounts", 4).max(1) as usize;
+        let serial = self.config.get_str("execution", "accounts_mode", "parallel").eq_ignore_ascii_case("serial");
+        let parallel = if serial { 1 } else { self.config.get_i64("execution", "parallel_accounts", 4).max(1) as usize };
         let workers = parallel.min(windows.len());
         if workers > 1 {
             self.run_at_once(&windows, workers, only_profile, plan)?;
         } else {
+            if serial && windows.len() > 1 {
+                crate::info!("Serial mode: {} account(s), one Chrome at a time.", windows.len());
+            }
             for (i, (account, window)) in windows.iter().enumerate() {
                 cancel::check()?;
                 crate::info!("{}", "=".repeat(60));
                 crate::info!("ACCOUNT {}/{}: '{}'", i + 1, windows.len(), account.name);
                 crate::info!("{}", "=".repeat(60));
                 self.run_account_with_restart(account, window.as_ref(), only_profile, plan)?;
+                // The last one is closed, or left open, by the end of the run, as configured.
+                if serial && i + 1 < windows.len() {
+                    crate::info!("Account '{}' done; closing its browser before the next account.", account.name);
+                    window.close_now();
+                }
             }
         }
         Ok(self.summary(started))

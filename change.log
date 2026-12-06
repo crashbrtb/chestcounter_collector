@@ -1,3 +1,9 @@
+4.3.3 - Serial collection, one Chrome at a time.
+  - New Execution > How accounts run (accounts_mode): parallel (as before, up to "Accounts at the
+    same time") or serial: one account at a time, all its profiles, then its Chrome is closed before
+    the next account's opens. The last account's browser follows "Close browser on finish".
+  - Cargo.lock refreshed (itoa 1.0.19, uuid 1.29.2).
+
 4.3.2 - The announced tournaments on the clan site.
   - Besides those starting within four days, the Tournaments window sent to the site carries the
     tournaments the game announces ahead (show_before_announce: Trials of Olympus, Season's Legacy,

@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::browser::Browser;
@@ -33,6 +34,9 @@ pub trait Window: Send + Sync {
     fn game_link(&self) -> Option<Box<dyn GameApi>>;
     /// A started Journal feed; None when it could not start.
     fn journal(&self) -> Option<Box<dyn JournalSource + Send>>;
+    /// Closes the browser now, whatever 'Close browser on finish' says: the run is
+    /// done with this window (serial mode, before the next account's opens).
+    fn close_now(&self);
     fn close(&self);
     fn disconnect(&self);
 }
@@ -48,6 +52,8 @@ pub struct RealWindow {
     pub browser: Arc<Browser>,
     pub login: LoginManager,
     close_on_finish: bool,
+    /// Closed by close_now: the end of the run has nothing left to close.
+    closed: AtomicBool,
 }
 
 fn status() -> Option<Arc<dyn Fn(&str) + Send + Sync>> {
@@ -58,7 +64,8 @@ impl RealWindow {
     pub fn new(config: &ConfigManager, browser: Browser) -> Self {
         let browser = Arc::new(browser);
         let login = LoginManager::new(browser.clone(), &config.section("login"));
-        RealWindow { browser, login, close_on_finish: config.get_bool("execution", "close_browser_on_finish", true) }
+        RealWindow { browser, login, close_on_finish: config.get_bool("execution", "close_browser_on_finish", true),
+                     closed: AtomicBool::new(false) }
     }
 }
 
@@ -67,6 +74,7 @@ impl Window for RealWindow {
         self.browser.port
     }
     fn start_browser(&self) -> Res<()> {
+        self.closed.store(false, Ordering::SeqCst);
         if self.browser.is_connected() {
             return Ok(());
         }
@@ -107,7 +115,14 @@ impl Window for RealWindow {
         let mut feed = JournalFeed::new(self.browser.target(), status());
         feed.start().then(|| Box::new(feed) as Box<dyn JournalSource + Send>)
     }
+    fn close_now(&self) {
+        self.browser.close();
+        self.closed.store(true, Ordering::SeqCst);
+    }
     fn close(&self) {
+        if self.closed.load(Ordering::SeqCst) {
+            return;
+        }
         if self.close_on_finish {
             self.browser.close();
         } else {

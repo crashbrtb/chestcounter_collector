@@ -17,6 +17,8 @@ struct FakeWindow {
     port: u16,
     browser_starts: Mutex<usize>,
     restarts: Mutex<usize>,
+    closed_now: Mutex<usize>,
+    open: AtomicBool,
     switched: Mutex<Vec<String>>,
     unreachable: AtomicBool,
     active: Mutex<String>,
@@ -34,6 +36,7 @@ impl Window for FakeWindow {
             return Err(Error::WrongWindow("port taken".into()));
         }
         *self.browser_starts.lock().unwrap() += 1;
+        self.open.store(true, Ordering::SeqCst);
         Ok(())
     }
     fn login_enabled(&self) -> bool {
@@ -74,6 +77,10 @@ impl Window for FakeWindow {
     }
     fn journal(&self) -> Option<Box<dyn JournalSource + Send>> {
         None
+    }
+    fn close_now(&self) {
+        *self.closed_now.lock().unwrap() += 1;
+        self.open.store(false, Ordering::SeqCst);
     }
     fn close(&self) {}
     fn disconnect(&self) {}
@@ -568,6 +575,40 @@ fn one_at_a_time_when_set_to_one() {
     let module = chests_with(&w, Box::new(move |_w, p| s.lock().unwrap().push(p.name.clone())));
     w.runner(FakeWindows::each(&w.config), vec![module]).run(None, None, None, false).unwrap();
     assert_eq!(vec!["A0", "A1", "B0", "C0"], *seen.lock().unwrap());
+}
+
+#[test]
+fn serial_mode_opens_one_chrome_at_a_time_and_closes_each_before_the_next() {
+    let mut w = at_once();
+    w.config.set("execution", "accounts_mode", json!("serial"));
+    w.config.set("execution", "parallel_accounts", json!(4));
+    let windows = FakeWindows::each(&w.config);
+    let seen: Arc<Mutex<Vec<(String, usize)>>> = Arc::new(Mutex::new(vec![]));
+    let (s, ws) = (seen.clone(), windows.clone());
+    let module = chests_with(&w, Box::new(move |_w, p| {
+        let open = ["A", "B", "C"].iter().filter(|n| ws.window(n).open.load(Ordering::SeqCst)).count();
+        s.lock().unwrap().push((p.name.clone(), open));
+    }));
+    let summary = w.runner(windows.clone(), vec![module]).run(None, None, None, false).unwrap();
+    assert!(summary.failures.is_empty());
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(vec![("A0".to_string(), 1), ("A1".into(), 1), ("B0".into(), 1), ("C0".into(), 1)], seen);
+    assert_eq!(1, *windows.window("A").closed_now.lock().unwrap());
+    assert_eq!(1, *windows.window("B").closed_now.lock().unwrap());
+    // The last account's browser is left to the end of the run and its setting.
+    assert_eq!(0, *windows.window("C").closed_now.lock().unwrap());
+}
+
+#[test]
+fn parallel_mode_closes_no_browser_during_the_run() {
+    let mut w = at_once();
+    w.config.set("execution", "parallel_accounts", json!(1));
+    let module = chests_with(&w, Box::new(|_w, _p| {}));
+    let windows = FakeWindows::each(&w.config);
+    w.runner(windows.clone(), vec![module]).run(None, None, None, false).unwrap();
+    for name in ["A", "B", "C"] {
+        assert_eq!(0, *windows.window(name).closed_now.lock().unwrap());
+    }
 }
 
 #[test]
