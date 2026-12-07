@@ -38,6 +38,8 @@ use theme::{ACCENT, BG, BORDER, CARD, ERR, INPUT, MUTED, OK, PANEL, TEXT, TEXT_D
 const MAX_LOG_LINES: usize = 5000;
 /// Width of the label column in front of every parameter.
 const LABEL_WIDTH: f32 = 210.0;
+/// The days the "Recover" button of the tournaments module walks again.
+const RECOVER_DAYS: i64 = 15;
 
 /// The numbers the Execution page opens with.
 #[derive(Default)]
@@ -169,6 +171,7 @@ enum Dialog {
 enum Action {
     RunAll,
     RunModule(Kind),
+    RecoverEvents,
     RestoreDefaults,
     RemoveAccount(usize),
 }
@@ -516,12 +519,20 @@ impl GuiApp {
     }
 
     fn start_run(&mut self, force: bool, only: Option<Kind>) {
+        self.start_with(force, only, false)
+    }
+
+    fn start_with(&mut self, force: bool, only: Option<Kind>, recover: bool) {
         let (config, slot) = (self.config.clone(), self.context.clone());
         CANCELLATION.reset();
         escape_watcher().start();
         self.background(true, move || {
             let ctx = Self::ensure_context(&config, &slot);
             let modules: Vec<Arc<dyn Module>> = match only {
+                Some(Kind::Events) if recover => {
+                    crate::info!("Recovering the tournament results of the last {} days.", RECOVER_DAYS);
+                    vec![Kind::events_recovery(&config, RECOVER_DAYS)]
+                }
                 Some(k) => {
                     crate::info!("Running only '{}' (schedule ignored).", k.title());
                     vec![k.instantiate(&config)]
@@ -564,6 +575,7 @@ impl GuiApp {
         match action {
             Action::RunAll => self.start_run(self.force, None),
             Action::RunModule(k) => self.start_run(true, Some(k)),
+            Action::RecoverEvents => self.start_with(true, Some(Kind::Events), true),
             Action::RestoreDefaults => self.restore_defaults(),
             Action::RemoveAccount(i) => {
                 if i < self.accounts.len() {
@@ -725,6 +737,7 @@ impl GuiApp {
             }
         });
         let mut run: Option<Kind> = None;
+        let mut recover = false;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for kind in KINDS {
                 let section = kind.section();
@@ -734,6 +747,14 @@ impl GuiApp {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.add_enabled(!busy, theme::success("▶  Run only this module")).clicked() {
                                 run = Some(kind);
+                            }
+                            if kind == Kind::Events
+                                && ui.add_enabled(!busy, egui::Button::new(format!("⟲  Recover the last {} days", RECOVER_DAYS)))
+                                    .on_hover_text("Reads the tournament results of the last days again, whatever was \
+                                                    searched before, and sends to the clan sites what they lack or what \
+                                                    changed. What a site has already published is left as it is.")
+                                    .clicked() {
+                                recover = true;
                             }
                         });
                     });
@@ -753,6 +774,13 @@ impl GuiApp {
                 ui.add_space(10.0);
             }
         });
+        if recover {
+            self.confirm(Kind::Events.title(), &format!("Recover the tournament results of the last {} days now?\n\nThe \
+                                                         Journal of each profile is read again and the clan site gets what it \
+                                                         lacks or what changed; what it published stays.\nThe other modules \
+                                                         are left out and the browser will be automated.", RECOVER_DAYS),
+                         Action::RecoverEvents);
+        }
         if let Some(kind) = run {
             self.confirm(kind.title(), &format!("Run only '{}' now with saved configuration?\n\nThe other modules are left out and the \
                                                  schedule is ignored.\nThe browser will be automated.", kind.title()),

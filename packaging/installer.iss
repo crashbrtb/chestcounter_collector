@@ -2,7 +2,7 @@
 ; Built by build.ps1, which passes AppVersion from Cargo.toml and fills ..\dist first.
 
 #ifndef AppVersion
-  #define AppVersion "4.3.3"
+  #define AppVersion "4.3.5"
 #endif
 
 [Setup]

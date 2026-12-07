@@ -857,7 +857,7 @@ mod tests {
             assert_eq!(&json!(kind.default_enabled()), b.get("enabled").unwrap());
             assert_eq!(&json!(kind.default_schedule()), b.get("schedule").unwrap());
         }
-        assert_eq!(&json!("once a day"), bucket(&data, "modules.events").unwrap().get("schedule").unwrap());
+        assert_eq!(&json!("every run"), bucket(&data, "modules.events").unwrap().get("schedule").unwrap());
         assert_eq!(&json!("14:00"), bucket(&data, "modules.events").unwrap().get("day_start").unwrap());
     }
 
@@ -873,7 +873,7 @@ mod tests {
         cm.save().unwrap();
         let again = ConfigManager::open(&path).unwrap();
         assert_eq!(Some(json!(365)), again.get("modules.events", "days_back"));
-        assert_eq!(Some(json!("once a day")), again.get("modules.events", "schedule"));
+        assert_eq!(Some(json!("every run")), again.get("modules.events", "schedule"));
         assert_eq!(Some(json!(0.2)), again.get("modules.chests", "open_interval"));
         assert_eq!(Some(json!(false)), again.get("modules.events", "enabled"));
     }

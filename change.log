@@ -1,7 +1,41 @@
-4.3.3 - Serial collection, one Chrome at a time.
+4.3.5 - Tournaments in divisions: every member of the clan, from every division.
+  - A ranking is read by its shape, not by its message's name or position: every list of
+    [[player_id], points] rows, at any depth, in any message, is a group (a division, a realm's
+    group or the clanmates' card). Tournaments with over a hundred divisions are read whole.
+  - The player's own results in the Journal are opened too, not only the clanmates' cards: they
+    are the ones that carry the divisions (and the world's top 1000).
+  - The clan's members (its record, route 15000, and their profiles, route 402, by clan id - never
+    by tag) are learned before the walk; only their rows are kept of the divisions, and every
+    member gets a row.
+  - A member with a score of 0 goes as 0; a member whose score the game did not give (in no group,
+    or outside a list cut at 1000) goes with no points (null), which the site shows as N/D and counts
+    as 0 for its goals. The clan tab of the Tournaments window (route 38003) completes them when it
+    holds the same edition (ended within 30 minutes of the Journal's date, someone with points, no
+    score different from the ones read).
+  - Groups of one tournament in several messages or results (same type, ranking and end) are
+    joined once; a player in two groups keeps the latest, and the log says so.
+  - Each row sent carries league_level and division_position (the place among every clan's
+    players), apart from position, the place in the clan by points. groups_read,
+    members_without_points and members_not_found go with each ranking.
+  - Tournaments are named by type:variant from the game's catalogue (1007:1 Doomsday, 1007:14
+    Arachne's Swarm), the name by type only as fallback.
+  - The tournament module runs with every collection by default (it was once a day), so the
+    scores on the site follow each chest collection.
+  - New button "Recover the last 15 days" on the tournament module's card (Modules page): walks
+    the last 15 days of the Journal whole again and sends the clan site what it lacks or what
+    changed; what the site published stays.
+  - A ranking in a format nothing reads is logged as a WARNING with its shape only (kinds and
+    sizes, no ids, no names), instead of a sample of its values.
+  - Tools: 'tbcollector tournament-csv --days N' writes the clan's tournament scores of the last
+    days to a CSV (N/D where the game gave none); 'tbcollector rating-probe' asks the Tournaments
+    window's routes for given keys.
+
+4.3.4 - Serial collection, one Chrome at a time.
   - New Execution > How accounts run (accounts_mode): parallel (as before, up to "Accounts at the
     same time") or serial: one account at a time, all its profiles, then its Chrome is closed before
     the next account's opens. The last account's browser follows "Close browser on finish".
+
+4.3.3 - Updated dependencies.
   - Cargo.lock refreshed (itoa 1.0.19, uuid 1.29.2).
 
 4.3.2 - The announced tournaments on the clan site.

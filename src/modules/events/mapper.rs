@@ -7,8 +7,8 @@
 //! 3. a type the site's catalogue has no name for is told to the catalogue, nameless;
 //!    its rankings wait, and the search is not complete.
 //!
-//! Which cards are the clan's is in the list: the fourth field of a classic result
-//! is 1 for the clan's ranking and 0 for the player's own (a world ranking).
+//! The fourth field of a classic result is 1 for the clanmates' card and 0 for the
+//! player's own result; both are asked for, as the divisions come in the latter.
 
 use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -172,7 +172,8 @@ impl<'a> JournalMapper<'a> {
             self.pointed_out.insert(kind.clone());
             self.log(&format!("A kind of entry nothing reads yet: {}", kind));
         }
-        let Some(entry) = entry.filter(|e| e.has_details) else { return Ok(()) };
+        // The clanmates' card and the player's own result alike: the divisions come in the latter.
+        let Some(entry) = entry else { return Ok(()) };
 
         let per_page = self.options.cards_per_page.max(1);
         let mut card = MappedCard {
@@ -205,16 +206,20 @@ impl<'a> JournalMapper<'a> {
         };
         self.failures = 0;
         self.collector.take_stream(&expand_blobs(&Value::Arr(answer)), now_f64());
+        for note in self.collector.take_notes() {
+            self.log(&format!("  {}", note));
+        }
 
-        if let Some((key, _, _, ranking)) = self.collector.rankings.get(&entry.result_uid).cloned() {
+        if let Some(detail) = self.collector.rankings.get(&entry.result_uid) {
+            let (key, ranking) = (detail.key.clone(), detail.ranking.clone());
             card.status = STATUS_MAPPED.into();
             card.tournament_key = key.or(entry.tournament_key.clone());
             card.ranking = ranking;
             let probe = Tournament { ranking: card.ranking.clone(), ..Tournament::new(&entry.result_uid, card.tournament_key.as_deref(), None) };
             card.name = (self.known_name)(&probe);
-        } else if let Some((kind, sample)) = self.collector.unknown_details.get(&entry.result_uid).cloned() {
+        } else if let Some((kind, shape)) = self.collector.unknown_details.get(&entry.result_uid).cloned() {
             card.status = format!("{}: {}", STATUS_UNKNOWN_FORMAT, kind);
-            self.log(&format!("  The game answered a ranking in a format not read yet: {} · {}", kind, sample));
+            self.log(&format!("  WARNING: the game answered a ranking in a format not read yet: {} · {}", kind, shape));
         }
         self.cards.push(card);
         Ok(())
@@ -329,6 +334,10 @@ pub mod tests {
         format!("11111111-0000-4000-8000-{:012}", n)
     }
 
+    /// Players of realm 1 (ids are `realm << 32 | number`).
+    pub const P1: i128 = (1 << 32) | 1001;
+    pub const P2: i128 = (1 << 32) | 1002;
+
     pub fn ranking_entry(n: i128, ended_at: i128, key: (i64, i64), clan: i64) -> Value {
         let summary = Value::Bin(pack(&arr![journal::USER_RESULT, Value::Nil, arr![key.0, key.1], clan]));
         arr![uid(n), ended_at, ended_at * 1000, journal::USER_RESULT, arr![summary], true, false, false, uid(n + 5000)]
@@ -352,14 +361,20 @@ pub mod tests {
         pub detail: Option<Value>,
         /// The detail answered for one result uid, before anything else.
         pub details: HashMap<String, Value>,
+        /// The clan's record: its id and members.
+        pub clan: Option<(i128, Vec<i128>)>,
+        pub me: Option<i128>,
+        /// player -> clan, written in the profiles (row[11]).
+        pub clan_of: HashMap<i128, i128>,
     }
 
     impl FakeFeed {
         pub fn new(entries: Vec<Value>) -> Self {
-            let players = vec![1001, 1002];
-            let names = players.iter().map(|p| (*p, format!("Player {}", p))).collect();
+            let players = vec![P1, P2];
+            let names = players.iter().map(|p| (*p, format!("Player {}", p & 0xffff_ffff))).collect();
             FakeFeed { entries, players, names, per_request: 3, asked_rankings: vec![], asked_profiles: vec![], asked_sizes: vec![],
-                       failing: HashSet::new(), cut_at: None, detail: None, details: HashMap::new() }
+                       failing: HashSet::new(), cut_at: None, detail: None, details: HashMap::new(), clan: None, me: None,
+                       clan_of: HashMap::new() }
         }
     }
 
@@ -399,10 +414,21 @@ pub mod tests {
             self.asked_profiles.push(ids.to_vec());
             let rows: Vec<Value> = ids
                 .iter()
-                .filter_map(|p| self.names.get(p).map(|n| arr![arr![*p], 0, n.clone(), "", 0, 0, 0, 0, 0, 0, 5]))
+                .filter_map(|p| {
+                    let clan = self.clan_of.get(p).map(|c| arr![*c]).unwrap_or(Value::Nil);
+                    self.names.get(p).map(|n| arr![arr![*p], 0, n.clone(), "", 0, 0, 0, 0, 0, 0, 5, clan, 0, "KOK"])
+                })
                 .collect();
             collector.take_profiles(&arr![arr![Value::Arr(rows)]]);
             Ok(())
+        }
+
+        fn player_id(&self) -> Option<i128> {
+            self.me
+        }
+
+        fn clan_members(&mut self, clan_id: i128) -> Res<Vec<i128>> {
+            Ok(self.clan.as_ref().filter(|(c, _)| *c == clan_id).map(|(_, m)| m.clone()).unwrap_or_default())
         }
     }
 
@@ -433,12 +459,12 @@ pub mod tests {
     }
 
     #[test]
-    fn every_page_is_walked_and_only_the_clans_rankings_are_asked_for() {
+    fn every_page_is_walked_and_every_ranking_is_asked_for() {
         let mut feed = FakeFeed::new(vec![ranking_entry(1, NOW, (1024, 1), 1), other_entry(2, NOW - 1, "battle"),
                                           ranking_entry(3, NOW - 2, (1024, 1), 0), ranking_entry(4, NOW - 3, (1024, 1), 1),
                                           other_entry(5, NOW - 4, "battle")]);
         let w = walk(&mut feed, &mut named, quick());
-        assert_eq!(vec![uid(5001), uid(5004)], feed.asked_rankings, "not the player's own world ranking");
+        assert_eq!(vec![uid(5001), uid(5003), uid(5004)], feed.asked_rankings, "the player's own result too: it has the divisions");
         assert_eq!(FINISH_END, w.finish);
         assert!(w.cards.iter().all(|c| c.status == STATUS_MAPPED));
         assert_eq!(vec![Some("Player 1001".to_string()), Some("Player 1002".to_string())],
@@ -448,9 +474,9 @@ pub mod tests {
     #[test]
     fn the_names_are_asked_for_once_and_only_those_missing() {
         let mut feed = FakeFeed::new(vec![ranking_entry(1, NOW, (1024, 1), 1), ranking_entry(2, NOW - 1, (1024, 1), 1)]);
-        feed.names = HashMap::from([(1001, "Lion".to_string())]);
+        feed.names = HashMap::from([(P1, "Lion".to_string())]);
         let w = walk(&mut feed, &mut named, quick());
-        assert_eq!(vec![vec![1001, 1002]], feed.asked_profiles);
+        assert_eq!(vec![vec![P1, P2]], feed.asked_profiles);
         assert_eq!(vec![1, 1], w.cards.iter().map(|c| c.unnamed).collect::<Vec<_>>());
     }
 

@@ -186,7 +186,9 @@ pub fn signature(t: &Tournament) -> String {
     let rows: Vec<Value> = t
         .rows
         .iter()
-        .map(|r| Value::Arr(vec![Value::Int(r.player_id), Value::Int(r.points), Value::Str(r.name.clone().unwrap_or_default())]))
+        // N/D is written as nil: when the score is found later, the ranking goes again.
+        .map(|r| Value::Arr(vec![Value::Int(r.player_id), if r.placed { Value::Int(r.points) } else { Value::Nil },
+                                 Value::Str(r.name.clone().unwrap_or_default())]))
         .collect();
     let text = py_json(&Value::Arr(vec![Value::Str(t.result_uid.clone()), Value::Arr(rows)]), true);
     hex::encode(Sha1::digest(text.as_bytes()))
@@ -392,6 +394,69 @@ pub fn send_found(client: &dyn Site, tournaments: &[Tournament], name_for: NameF
 }
 
 /// One automatic search.
+/// Who is in the clan, before any ranking is read: the tournaments with divisions
+/// list players of every clan, and only the clan's members are kept of them. The
+/// clan's record gives the ids; their profiles (route 402) say which are in this
+/// clan by its id, never by its tag, which several clans share. How many members.
+pub fn learn_clan(feed: &mut dyn JournalSource, collector: &mut JournalCollector, clan_id: Option<i128>,
+                  log: &mut dyn FnMut(&str)) -> Res<usize> {
+    let Some(clan) = clan_id else {
+        log("The clan is not known: only the clanmates' cards can be sent, not rankings in divisions.");
+        return Ok(0);
+    };
+    let me = feed.player_id();
+    let mut ids = match feed.clan_members(clan) {
+        Ok(ids) => ids,
+        Err(crate::error::Error::GameLink(e)) => {
+            log(&format!("Could not read the clan's members: {}.", e));
+            vec![]
+        }
+        Err(e) => return Err(e),
+    };
+    ids.extend(collector.profiles_in(clan));
+    ids.extend(me);
+    ids.sort();
+    ids.dedup();
+    if !ids.is_empty() {
+        match feed.fetch_profiles(&ids, collector) {
+            Ok(()) => {}
+            Err(crate::error::Error::GameLink(e)) => log(&format!("Could not ask for the members' profiles: {}.", e)),
+            Err(e) => return Err(e),
+        }
+    }
+    let n = collector.set_clan(clan, me);
+    if n == 0 {
+        log("No member of the clan is known: only the clanmates' cards can be sent, not rankings in divisions.");
+    } else {
+        log(&format!("{} member(s) of the clan known: their results are picked out of every division.", n));
+    }
+    Ok(n)
+}
+
+/// Members no group listed get their score from the clan tab of the Tournaments
+/// window (route 38003), while it still holds that edition: it keeps only the last
+/// one, until the next starts.
+pub fn complete_from_clan_tabs(feed: &mut dyn JournalSource, collector: &mut JournalCollector, log: &mut dyn FnMut(&str)) -> Res<()> {
+    let keys = collector.keys_to_complete();
+    if keys.is_empty() {
+        return Ok(());
+    }
+    match feed.clan_tabs(&keys) {
+        Ok(tabs) => {
+            for (key, ended_at, scores) in tabs {
+                collector.take_clan_tab(&key, ended_at, &scores);
+            }
+        }
+        Err(crate::error::Error::GameLink(e)) => log(&format!("Could not read the clan tab of the Tournaments window: {}.", e)),
+        Err(e) => return Err(e),
+    }
+    for t in collector.tournaments().iter().filter(|t| t.from_clan_tab > 0) {
+        log(&format!("{} ({}): {} member(s) completed from the clan tab of the Tournaments window.",
+                     t.tournament_key.as_deref().unwrap_or("?"), t.ended_at_text(), t.from_clan_tab));
+    }
+    Ok(())
+}
+
 pub struct AutoSearch<'a> {
     pub feed: &'a mut dyn JournalSource,
     pub collector: &'a mut JournalCollector,
@@ -438,6 +503,8 @@ impl<'a> AutoSearch<'a> {
             (self.on_log)("First search: walking the whole Journal.");
         }
 
+        self.learn_clan()?;
+
         // A cancellation during the walk leaves through here: nothing is sent and nothing is reported.
         let options = self.options.clone();
         let (cards, reason, clan_cards) = {
@@ -448,6 +515,7 @@ impl<'a> AutoSearch<'a> {
         };
         summary.cards = cards;
         summary.reason = reason;
+        complete_from_clan_tabs(&mut *self.feed, &mut *self.collector, &mut *self.on_log)?;
         summary.clan_results = send_clan_results(self.client, &clan_cards, self.clan_id, &mut *self.items, &mut *self.history,
                                                  &mut *self.on_log);
         self.send(&mut summary);
@@ -463,6 +531,10 @@ impl<'a> AutoSearch<'a> {
         Ok(summary)
     }
 
+    fn learn_clan(&mut self) -> Res<()> {
+        learn_clan(&mut *self.feed, &mut *self.collector, self.clan_id, &mut *self.on_log).map(|_| ())
+    }
+
     fn send(&mut self, summary: &mut Summary) {
         let entries = mapper::catalogue_entries(&summary.cards);
         if !entries.is_empty() {
@@ -473,8 +545,24 @@ impl<'a> AutoSearch<'a> {
         }
         let waiting: Vec<&str> =
             summary.cards.iter().filter(|c| c.status == mapper::STATUS_NO_NAME).map(|c| c.result_uid.as_str()).collect();
-        let tournaments: Vec<Tournament> =
-            self.collector.tournaments().into_iter().filter(|t| !waiting.contains(&t.result_uid.as_str())).collect();
+        let tournaments: Vec<Tournament> = self
+            .collector
+            .tournaments()
+            .into_iter()
+            .filter(|t| !t.result_uids.iter().any(|u| waiting.contains(&u.as_str())))
+            .collect();
+        for t in &tournaments {
+            let label = t.tournament_key.clone().unwrap_or_else(|| crate::text::head(&t.result_uid, 8));
+            if t.needs_clan {
+                (self.on_log)(&format!("WARNING: {} ({}) came in {} division(s), but the clan's members are not known: not sent.",
+                                       label, t.ended_at_text(), t.groups));
+            } else if t.has_ranking() && (t.groups > 1 || t.result_uids.len() > 1 || t.conflicts > 0 || t.not_found() > 0) {
+                (self.on_log)(&format!("{} ({}): {} group(s) read in {} result(s), {} member(s), {} with 0, {} N/D{}.", label,
+                                       t.ended_at_text(), t.groups, t.result_uids.len(), t.rows.len(), t.without_points(),
+                                       t.not_found(),
+                                       if t.conflicts > 0 { format!(", {} found in more than one group", t.conflicts) } else { String::new() }));
+            }
+        }
         let (outcomes, skipped) = send_found(self.client, &tournaments, &mut *self.catalogue_name, &mut *self.history,
                                              &self.client_version, &mut *self.on_log);
         summary.outcomes = outcomes;
@@ -510,6 +598,7 @@ mod tests {
     use super::*;
     use crate::modules::events::journal::tests::ENDED_AT;
     use crate::modules::events::journal::RankingRow;
+    use crate::arr;
     use crate::modules::events::mapper::tests::{ranking_entry, uid, FakeFeed};
     use std::cell::RefCell;
 
@@ -639,15 +728,53 @@ mod tests {
     }
 
     #[test]
+    fn a_ranking_in_divisions_sends_every_member_of_the_clan_and_nobody_else() {
+        let site = FakeSite::new(None, None);
+        let mut feed = FakeFeed::new(vec![ranking_entry(1, ENDED_AT, (1024, 1), 1)]);
+        let realm = |n: i128| (7 << 32) | n;
+        let (ana, bia, zeca, me) = (realm(1), realm(2), realm(3), realm(4));
+        let stranger = (8 << 32) | 9;
+        feed.clan = Some((OUR_CLAN, vec![ana, bia, zeca, me]));
+        feed.me = Some(me);
+        feed.names = [(ana, "Ana"), (bia, "Bia"), (zeca, "Zeca"), (me, "Eu"), (stranger, "Intruso")]
+            .into_iter().map(|(p, n)| (p, n.to_string())).collect();
+        feed.clan_of = [(ana, OUR_CLAN), (bia, OUR_CLAN), (zeca, OUR_CLAN), (me, OUR_CLAN), (stranger, (8 << 32) | 1)].into_iter().collect();
+        let division = |level: i64, size: i128, ours: &[(i128, i128)]| {
+            let rows: Vec<Value> = (1..=size)
+                .map(|place| arr![arr![ours.iter().find(|(p, _)| *p == place).map(|(_, id)| *id).unwrap_or((9 << 32) | place)],
+                                  10_000 - place])
+                .collect();
+            arr![level, 1, Value::Arr(rows), arr![], arr![]]
+        };
+        feed.detail = Some(Value::Bin(crate::tbcodec::pack(&arr![journal::USER_RESULT, arr![1024, 1], 1,
+            arr![division(2, 300, &[(4, bia), (5, stranger)]), division(1, 500, &[(250, ana)])]])));
+        let mut sent = Map::new();
+        search(&mut feed, &site, &mut sent, &mut epic, None, false);
+        assert_eq!(vec![vec![ana, bia, zeca, me]], feed.asked_profiles, "only the members' profiles are asked for");
+        let posts = site.posts.borrow();
+        assert_eq!(1, posts.len());
+        let rows: Vec<(String, Json, Json, Json)> = posts[0]["rows"].as_array().unwrap().iter()
+            .map(|r| (r["name"].as_str().unwrap().to_string(), r["points"].clone(), r["league_level"].clone(),
+                      r["division_position"].clone()))
+            .collect();
+        assert_eq!(vec![("Bia".to_string(), json!(9_996), json!(2), json!(4)), ("Ana".to_string(), json!(9_750), json!(1), json!(250)),
+                        ("Zeca".to_string(), Json::Null, Json::Null, Json::Null), ("Eu".to_string(), Json::Null, Json::Null, Json::Null)],
+                   rows, "a member in no division goes with no score: N/D on the site");
+        assert_eq!(json!(2), posts[0]["groups_read"]);
+        assert_eq!(json!(0), posts[0]["members_without_points"]);
+        assert_eq!(json!(2), posts[0]["members_not_found"]);
+    }
+
+    #[test]
     fn someone_without_a_name_goes_to_review() {
         let site = FakeSite::new(None, None);
         let mut feed = FakeFeed::new(vec![ranking_entry(1, ENDED_AT, (1024, 1), 1)]);
-        feed.names = std::collections::HashMap::from([(1001, "Lion".to_string())]);
+        feed.names = std::collections::HashMap::from([(mapper::tests::P1, "Lion".to_string())]);
         search(&mut feed, &site, &mut Map::new(), &mut epic, None, true);
         let posts = site.posts.borrow();
         assert_eq!(1, posts.len());
         assert_eq!(json!(false), posts[0]["auto_publish"]);
-        assert!(posts[0]["rows"].as_array().unwrap().iter().any(|r| r["name"] == "id:1002"));
+        assert!(posts[0]["rows"].as_array().unwrap().iter().any(|r| r["name"] == format!("id:{}", mapper::tests::P2)));
     }
 
     #[test]

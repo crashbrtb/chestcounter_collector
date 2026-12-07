@@ -304,6 +304,28 @@ pub fn parse_schedule(rows: &[Value]) -> Vec<ScheduleRow> {
         .collect()
 }
 
+/// The clan tab of the Tournaments window for tournaments that are over: for each
+/// key, when its last edition ended (the schedule's last change, while it waits for
+/// the next one) and every clan member's score in it (route 38003), 0 included. A
+/// key running again, or not in the schedule, is left out: its tab is another edition.
+pub fn clan_tabs(api: &dyn GameApi, keys: &[(i128, i128)]) -> Res<Vec<(String, i128, Vec<(i128, i128)>)>> {
+    if keys.is_empty() {
+        return Ok(vec![]);
+    }
+    let schedule = parse_schedule(&raw_schedule(api)?);
+    let mut out = Vec::new();
+    for (t, v) in keys {
+        let Some(row) = schedule.iter().find(|r| r.game_type == *t && r.variant == *v && !r.running && r.changed > 0) else { continue };
+        let frames = api.call(MEMBERS_ROUTE, crate::arr![crate::arr![*t, *v]])?;
+        let scores: Vec<(i128, i128)> = answer(&frames, MEMBERS_ROUTE)
+            .iter()
+            .filter_map(|r| Some((r.at(0)?.at(0)?.py_int()?, r.at(1)?.py_int()?)))
+            .collect();
+        out.push((key_of(*t, *v), row.changed, scores));
+    }
+    Ok(out)
+}
+
 /// The running ones, the ones starting within `UPCOMING_WITHIN` that the client knows,
 /// and the announced ones starting within `ANNOUNCED_WITHIN`.
 pub fn listed(schedule: &[ScheduleRow], catalog: &LiveCatalog, now: i128) -> Vec<ScheduleRow> {
@@ -330,7 +352,7 @@ pub fn listed(schedule: &[ScheduleRow], catalog: &LiveCatalog, now: i128) -> Vec
     out
 }
 
-fn identity(api: &dyn GameApi) -> Res<(i128, Option<i128>, Option<i128>)> {
+pub fn identity(api: &dyn GameApi) -> Res<(i128, Option<i128>, Option<i128>)> {
     let me = api.player_id().ok_or_else(|| crate::error::game("the game's session does not say who is playing"))?;
     for frame in api.call(PROFILES_ROUTE, crate::arr![crate::arr![crate::arr![me]]])? {
         for row in first_rows(&frame) {

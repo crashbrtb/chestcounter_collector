@@ -200,3 +200,264 @@ pub fn live(config: &ConfigManager, opts: &std::collections::HashMap<String, Str
         }
     }
 }
+
+// ------------------------------------------------------------ tournament-csv
+
+/// `tbcollector tournament-csv`: a test of the tournament reading, on the game already
+/// open. Walks the Journal back `--days` days (7 by default), reads every tournament
+/// with the clan's members picked out of every division, and writes one CSV line per
+/// tournament and member, "N/D" where the member's score was not found. It sends
+/// nothing to any site, does not switch profiles and leaves the browser open.
+pub fn tournament_csv(config: &ConfigManager, opts: &std::collections::HashMap<String, String>) -> i32 {
+    let mut config = config.clone();
+    // Every account, one with no enabled profile too: this only reads.
+    let accounts = config.accounts();
+    let wanted = opts.get("account").map(|a| a.to_lowercase());
+    let wanted_profile = opts.get("profile").map(|p| p.to_lowercase());
+    let found = accounts.iter().find_map(|a| {
+        if !wanted.as_ref().map(|w| a.name.to_lowercase().contains(w)).unwrap_or(true) {
+            return None;
+        }
+        // Any profile, a disabled one too: this only reads.
+        a.profiles
+            .iter()
+            .find(|p| wanted_profile.as_ref().map(|w| p.name.to_lowercase().contains(w)).unwrap_or(true))
+            .map(|p| (a.clone(), p.clone()))
+    });
+    let Some((account, profile)) = found else {
+        crate::error!("No enabled account and profile match.");
+        return EXIT_MISCONFIGURED;
+    };
+    let days: i64 = opts.get("days").and_then(|d| d.parse().ok()).unwrap_or(7);
+    let path = opts.get("out").map(std::path::PathBuf::from).unwrap_or_else(|| {
+        let dir = crate::paths::base_dir().join("execution_logs");
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join(format!("torneios_{}d_{}.csv", days, chrono::Local::now().format("%Y%m%d_%H%M%S")))
+    });
+
+    let windows = RealWindows::new(&mut config);
+    let window = windows.for_account(&account);
+    let result = (|| -> crate::error::Res<String> {
+        window.start_browser()?;
+        if window.active_among(std::slice::from_ref(&profile.name))?.is_empty() {
+            return Err(crate::error::Error::Session(format!(
+                "the game open is not on profile '{}': open it there and run again", profile.name)));
+        }
+        let mut feed = window.journal().ok_or_else(crate::link::not_started)?;
+        write_tournament_csv(feed.as_mut(), days, &path)
+    })();
+    // The game stays as it was: no logout, no closing.
+    window.disconnect();
+    match result {
+        Ok(summary) => {
+            crate::info!("{}", summary);
+            crate::info!("CSV written to {}", path.display());
+            EXIT_OK
+        }
+        Err(e) => {
+            crate::error!("tournament-csv: {}", e);
+            EXIT_FAILED
+        }
+    }
+}
+
+fn csv_text(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+fn write_tournament_csv(feed: &mut dyn JournalSource, days: i64, path: &std::path::Path) -> crate::error::Res<String> {
+    use crate::modules::events::{autosend, catalog, mapper};
+    let mut collector = journal::JournalCollector::new(None);
+    let mut log = |t: &str| crate::info!("{}", t);
+    let clan = feed.clan_id()?;
+    crate::info!("Clan of the open profile: {:?}", clan);
+    autosend::learn_clan(feed, &mut collector, clan, &mut log)?;
+    // The game's own catalogue names each type:variant (1007:1 Doomsday, 1007:14 Arachne's
+    // Swarm); the name by type alone is only the fallback, as it is the same for every variant.
+    let live = crate::modules::events::live::LiveCatalog::current(&crate::modules::events::live::cache_path(
+        &crate::paths::module_data_dir().join("events")))
+        .map_err(|e| crate::warn!("The game's catalogue is unavailable ({}): names by type only.", e))
+        .unwrap_or_default();
+    let name_of = |key: Option<&str>, ranking: &str| {
+        if let Some(n) = key.and_then(|k| live.tournaments.get(k)).map(|t| t.name.clone()).filter(|n| !n.trim().is_empty()) {
+            return n;
+        }
+        let game_type = key.and_then(|k| k.split(':').next()).and_then(|g| g.parse().ok());
+        catalog::lookup_tournament_name(game_type, if ranking.is_empty() { None } else { Some(ranking) })
+    };
+    let mut known = |t: &journal::Tournament| name_of(t.tournament_key.as_deref(), &t.ranking);
+    let options = mapper::MapperOptions { max_age_days: Some(days), ..Default::default() };
+    let cards = {
+        let mut m = mapper::JournalMapper::new(feed, &mut collector, options, &mut known, &mut log);
+        let cards = m.run()?;
+        crate::info!("Journal walked: {} ranking card(s), end: {}", cards.len(), m.finish_reason);
+        cards
+    };
+
+    autosend::complete_from_clan_tabs(feed, &mut collector, &mut log)?;
+
+    // Everyone of the clan, for the tournaments whose ranking could not be read.
+    let mut members: Vec<(i128, String)> = collector
+        .clan
+        .as_ref()
+        .map(|c| c.members.iter().map(|p| (*p, collector.profiles.get(p).map(|x| x.name.clone()).unwrap_or_default())).collect())
+        .unwrap_or_default();
+    members.sort_by_key(|m| m.1.to_lowercase());
+
+    let mut out = String::from("\u{feff}torneio;tipo;ranking;termino_utc;result_uid;posicao_no_cla;jogador;player_id;pontos;nivel_liga;\
+                                posicao_na_divisao;grupos_lidos;observacao\r\n");
+    let tournaments = collector.tournaments();
+    let (mut lines, mut nd, mut read) = (0usize, 0usize, 0usize);
+    for t in &tournaments {
+        let name = name_of(t.tournament_key.as_deref(), &t.ranking);
+        let head = format!("{};{};{};{};{}", csv_text(&name), csv_text(t.tournament_key.as_deref().unwrap_or("")),
+                           csv_text(&journal::ranking_label(&t.ranking)), csv_text(&t.ended_at_text()), csv_text(&t.result_uid));
+        let card = cards.iter().find(|c| t.result_uids.contains(&c.result_uid));
+        let why = if t.needs_clan {
+            "divisões lidas, mas os membros do clã não são conhecidos".to_string()
+        } else if !t.has_ranking() {
+            card.map(|c| c.status.clone()).unwrap_or_else(|| "ranking não lido".into())
+        } else {
+            String::new()
+        };
+        if t.has_ranking() {
+            read += 1;
+            for r in &t.rows {
+                let (points, level, place) = if r.placed {
+                    (r.points.to_string(), r.league_level.map(|l| l.to_string()).unwrap_or_else(|| "-".into()),
+                     r.division_position.map(|p| p.to_string()).unwrap_or_else(|| "-".into()))
+                } else {
+                    nd += 1;
+                    ("N/D".into(), "N/D".into(), "N/D".into())
+                };
+                out.push_str(&format!("{};{};{};{};{};{};{};{};{}\r\n", head, r.position, csv_text(&r.display_name()), r.player_id,
+                                      points, level, place, t.groups, csv_text(&why)));
+                lines += 1;
+            }
+        } else {
+            crate::warn!("{} ({}): {}", name, t.ended_at_text(), why);
+            for (p, n) in &members {
+                nd += 1;
+                out.push_str(&format!("{};;{};{};N/D;N/D;N/D;{};{}\r\n", head, csv_text(n), p, t.groups, csv_text(&why)));
+                lines += 1;
+            }
+        }
+    }
+    std::fs::write(path, out).map_err(|e| crate::error::Error::Other(e.to_string()))?;
+    Ok(format!("{} tournament(s), {} with a ranking read; {} line(s), {} N/D; {} member(s) of the clan.",
+               tournaments.len(), read, lines, nd, members.len()))
+}
+
+// ------------------------------------------------------------ rating-probe
+
+/// `tbcollector rating-probe --keys 1006:1[,...]`: a read-only probe of the Tournaments
+/// window's routes for some tournaments, on the game already open: the schedule row,
+/// the clan's players (38003), my and the clan's points (24201) and pages of the
+/// rankings (24003). Logs shapes, sizes and the clan's members found; no raw answers.
+pub fn rating_probe(config: &ConfigManager, opts: &std::collections::HashMap<String, String>) -> i32 {
+    use crate::modules::events::live;
+    let mut config = config.clone();
+    let accounts = config.accounts();
+    let wanted = opts.get("account").map(|a| a.to_lowercase());
+    let Some(account) = accounts.iter().find(|a| wanted.as_ref().map(|w| a.name.to_lowercase().contains(w)).unwrap_or(true)).cloned()
+    else {
+        crate::error!("No account matches.");
+        return EXIT_MISCONFIGURED;
+    };
+    let keys: Vec<(i128, i128)> = opts
+        .get("keys")
+        .map(|k| k.split(',').filter_map(|p| { let (a, b) = p.trim().split_once(':')?; Some((a.parse().ok()?, b.parse().ok()?)) }).collect())
+        .unwrap_or_default();
+    let windows = RealWindows::new(&mut config);
+    let window = windows.for_account(&account);
+    let result = (|| -> crate::error::Res<()> {
+        window.start_browser()?;
+        let api = window.game_link().ok_or_else(crate::link::not_started)?;
+        let (me, clan, kingdom) = live::identity(api.as_ref())?;
+        crate::info!("Me {} clan {:?} kingdom {:?}", me, clan, kingdom);
+        let members: std::collections::HashSet<i128> = match clan {
+            Some(c) => crate::link::clan_members(api.as_ref(), c)?.into_iter().collect(),
+            None => Default::default(),
+        };
+        crate::info!("{} member(s) in the clan's record", members.len());
+        let names = crate::link::player_names(api.as_ref(), &members.iter().copied().collect::<Vec<_>>()).unwrap_or_default();
+        let who = crate::arr![crate::arr![me], crate::arr![clan.unwrap_or(0)], kingdom.unwrap_or(0)];
+        let schedule = live::raw_schedule(api.as_ref())?;
+        let mut keys = keys.clone();
+        if opts.contains_key("running") {
+            // Every tournament the schedule says is running now (state 1).
+            for row in &schedule {
+                let int = |i: usize| row.at(i).and_then(|x| x.py_int());
+                let (Some(t), Some(v)) = (row.at(0).and_then(|k| k.at(0)).and_then(|x| x.py_int()), row.at(0).and_then(|k| k.at(1)).and_then(|x| x.py_int()))
+                else { continue };
+                if int(2) == Some(1) && !keys.contains(&(t, v)) {
+                    keys.push((t, v));
+                }
+            }
+            crate::info!("Running now: {:?}", keys);
+        }
+        let first = |frames: &[crate::tbcodec::Frame], route: i128| -> Option<Value> {
+            frames.iter().find(|f| f.route == Some(route)).map(|f| Value::Arr(f.objects.clone()))
+        };
+        let summarize = |label: &str, tree: Option<&Value>| {
+            let Some(tree) = tree else { crate::info!("{}: no answer", label); return };
+            let divisions = journal::find_divisions(tree);
+            crate::info!("{}: shape {}", label, journal::shape_of(tree));
+            // Rows of [[id], points, place...] too, which find_divisions does not take.
+            let mut found: Vec<(i128, i128, String)> = Vec::new();
+            for node in journal::iter_nodes(tree) {
+                if let Some(r) = node.as_arr() {
+                    if r.len() >= 2 {
+                        if let (Some(id), Some(pts)) = (r[0].as_arr().and_then(|i| i.first()).and_then(|v| v.strict_int()), r[1].strict_int()) {
+                            if members.contains(&id) {
+                                let rest: Vec<String> = r[2..].iter().map(|v| journal::shape_of(v).replace("int", &v.strict_int().map(|i| i.to_string()).unwrap_or_default())).collect();
+                                found.push((id, pts, rest.join(",")));
+                            }
+                        }
+                    }
+                }
+            }
+            found.sort_by_key(|f| -f.1);
+            found.dedup_by_key(|f| f.0);
+            crate::info!("{}: {} group(s) {:?}; {} clan member(s) found", label, divisions.len(),
+                         divisions.iter().map(|d| d.size).collect::<Vec<_>>(), found.len());
+            for (id, pts, rest) in found.iter().take(200) {
+                crate::info!("    {:<24} {:>14} {}", names.get(id).cloned().unwrap_or_else(|| id.to_string()), pts, rest);
+            }
+        };
+        for (t, v) in &keys {
+            crate::info!("===== {}:{} =====", t, v);
+            for row in schedule.iter().filter(|r| r.at(0).and_then(|k| k.at(0)).and_then(|x| x.py_int()) == Some(*t)
+                                              && r.at(0).and_then(|k| k.at(1)).and_then(|x| x.py_int()) == Some(*v)) {
+                let ints: Vec<String> = row.as_arr().map(|a| a[1..].iter().map(|x| x.py_int().map(|i| i.to_string()).unwrap_or_else(|| journal::shape_of(x))).collect()).unwrap_or_default();
+                crate::info!("schedule row: {}", ints.join(" | "));
+            }
+            let key = crate::arr![*t, *v];
+            match api.call(live::MEMBERS_ROUTE, crate::arr![key.clone()]) {
+                Ok(f) => summarize("38003 clan players", first(&f, live::MEMBERS_ROUTE).as_ref()),
+                Err(e) => crate::info!("38003: {}", e),
+            }
+            match api.call(live::SCORES_ROUTE, crate::arr![crate::arr![key.clone()]]) {
+                Ok(f) => crate::info!("24201: {}", first(&f, live::SCORES_ROUTE).map(|v| py_json(&v, false)).unwrap_or_default()),
+                Err(e) => crate::info!("24201: {}", e),
+            }
+            for page in [[1, 1], [2, 1], [1, 2], [11, 1]] {
+                let objects = crate::arr![who.clone(), crate::arr![key.clone(), crate::arr![page[0], page[1]]]];
+                match api.call_rating(live::RATINGS_ROUTE, objects) {
+                    Ok(f) => summarize(&format!("24003 page {:?}", page), first(&f, live::RATINGS_ROUTE).as_ref()),
+                    Err(e) => crate::info!("24003 page {:?}: {}", page, e),
+                }
+                crate::cancel::sleep(0.3)?;
+            }
+        }
+        Ok(())
+    })();
+    window.disconnect();
+    match result {
+        Ok(()) => EXIT_OK,
+        Err(e) => {
+            crate::error!("rating-probe: {}", e);
+            EXIT_FAILED
+        }
+    }
+}
