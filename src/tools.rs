@@ -43,6 +43,8 @@ pub fn run(tool: &str, args: &[String], config: &ConfigManager) -> i32 {
         "diagnose" => diagnose(config),
         "journal-dump" => crate::journal_dump::run(config, &opts),
         "live-tournaments" => crate::journal_dump::live(config, &opts),
+        "tournament-csv" => crate::journal_dump::tournament_csv(config, &opts),
+        "rating-probe" => crate::journal_dump::rating_probe(config, &opts),
         _ => EXIT_MISCONFIGURED,
     }
 }

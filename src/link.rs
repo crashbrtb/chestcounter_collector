@@ -41,7 +41,8 @@ use crate::cdp;
 use crate::error::{game, Error, Res};
 use crate::modules::chests::gifts::{clan_gifts, Gift, CLAN_ROUTE, OPEN_ROUTE};
 use crate::modules::events::journal::JournalCollector;
-use crate::modules::members::roster::{parse_profile_row, CLAN_RECORD_WHOLE, PROFILES_PER_REQUEST, PROFILES_ROUTE};
+use crate::modules::members::roster::{iter_lists, parse_clan_record, parse_profile_row, CLAN_RECORD_WHOLE, PROFILES_PER_REQUEST,
+                                      PROFILES_ROUTE};
 use crate::tbcodec::{self, Frame, LEUnpacker, Value};
 
 const GAME_ADDRESS: &str = "rubens-";
@@ -177,6 +178,18 @@ pub fn clan_id(api: &dyn GameApi) -> Res<Option<i128>> {
         }
     }
     Ok(None)
+}
+
+/// The ids of a clan's members, from its record (route 15000); [] when the record did not come.
+pub fn clan_members(api: &dyn GameApi, clan: i128) -> Res<Vec<i128>> {
+    for frame in api.call(CLAN_ROUTE, arr![arr![arr![arr![clan], CLAN_RECORD_WHOLE]]])? {
+        for node in iter_lists(&Value::Arr(frame.objects)) {
+            if let Some(record) = parse_clan_record(node).filter(|r| r.clan_id == clan) {
+                return Ok(record.ranks.iter().map(|(p, _)| *p).collect());
+            }
+        }
+    }
+    Ok(vec![])
 }
 
 /// Player id -> the name in the game, as many as it knows, 100 at a time.
@@ -673,6 +686,18 @@ pub trait JournalSource {
     fn clan_id(&mut self) -> Res<Option<i128>> {
         Ok(None)
     }
+    /// The player the game is on.
+    fn player_id(&self) -> Option<i128> {
+        None
+    }
+    /// The ids of the clan's members, as the clan's record lists them; [] when unknown.
+    fn clan_members(&mut self, _clan_id: i128) -> Res<Vec<i128>> {
+        Ok(vec![])
+    }
+    /// The clan tab of finished tournaments: (key, end of its last edition, [(player, points)]).
+    fn clan_tabs(&mut self, _keys: &[(i128, i128)]) -> Res<Vec<(String, i128, Vec<(i128, i128)>)>> {
+        Ok(vec![])
+    }
 }
 
 const FIND_SOCKET: &str = "new Promise(done=>{\
@@ -788,6 +813,18 @@ impl JournalSource for JournalFeed {
 
     fn clan_id(&mut self) -> Res<Option<i128>> {
         clan_id(&self.link)
+    }
+
+    fn player_id(&self) -> Option<i128> {
+        GameApi::player_id(&self.link)
+    }
+
+    fn clan_members(&mut self, clan: i128) -> Res<Vec<i128>> {
+        clan_members(&self.link, clan)
+    }
+
+    fn clan_tabs(&mut self, keys: &[(i128, i128)]) -> Res<Vec<(String, i128, Vec<(i128, i128)>)>> {
+        crate::modules::events::live::clan_tabs(&self.link, keys)
     }
 }
 

@@ -67,7 +67,7 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
             "--keep-open" => a.keep_open = true,
             "-h" | "--help" => a.help = true,
             "-V" | "--version" => a.version = true,
-            "fix-chest-types" | "audit-chest-types" | "diagnose" | "journal-dump" | "live-tournaments" => {
+            "fix-chest-types" | "audit-chest-types" | "diagnose" | "journal-dump" | "live-tournaments" | "tournament-csv" | "rating-probe" => {
                 a.tool = Some(arg.to_string());
                 a.rest = args[i + 1..].to_vec();
                 return Ok(a);
@@ -95,6 +95,8 @@ Usage:
   tbcollector diagnose        check the browser, every database and every clan site (reads only)
   tbcollector journal-dump [--account A] [--profile P] [--days N]  write the Journal's tournament cards (reads only)
   tbcollector live-tournaments [--account A]  write the game's Tournaments window to a file (reads only)
+  tbcollector tournament-csv [--account A] [--profile P] [--days N] [--out F]  test: every tournament of the last
+                              days, every clan member, to a CSV; N/D where no score was found (reads only)
 
 Exit codes: 0 done, 1 failures, 2 configuration issue, 3 cancelled.";
 

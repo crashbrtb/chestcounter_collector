@@ -147,7 +147,7 @@ impl Kind {
 
     pub fn default_schedule(self) -> &'static str {
         match self {
-            Kind::Members | Kind::Events => SCHEDULE_DAILY,
+            Kind::Members => SCHEDULE_DAILY,
             _ => SCHEDULE_EVERY_RUN,
         }
     }
@@ -238,6 +238,14 @@ impl Kind {
             Kind::Members => Arc::new(members::MembersModule { options }),
             Kind::Events => Arc::new(events::EventsModule { options, data_dir: crate::paths::module_data_dir() }),
         }
+    }
+
+    /// The events module walking the last `days` of the Journal whole again.
+    pub fn events_recovery(config: &ConfigManager, days: i64) -> Arc<dyn Module> {
+        let mut options = config.module(Kind::Events.key());
+        options.insert("days_back".into(), json!(days));
+        options.insert("recover".into(), json!(true));
+        Arc::new(events::EventsModule { options, data_dir: crate::paths::module_data_dir() })
     }
 
     pub fn enabled_in(self, config: &ConfigManager) -> bool {

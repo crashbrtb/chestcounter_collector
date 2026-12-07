@@ -3,9 +3,12 @@
 //! For each profile it asks the game for the Journal over the network and sends the
 //! rankings the site does not have yet (see autosend.rs). A profile belongs to one
 //! clan and each clan has its own site, so the site's address and API token are
-//! kept with the profile. It runs once a day by default, the game's day turning at
-//! 14:00; a search walks back `days_back` days at most, and after a complete one only
-//! the days since it.
+//! kept with the profile. It runs with every collection by default, the game's day
+//! turning at 14:00; a search walks back `days_back` days at most, and after a complete
+//! one only the days since it. The option `recover` (the window's "Recover the last 15
+//! days") walks the given days whole again. The scores of the clanmates come from the
+//! rankings in the Journal, divisions included, and the clan tab of the Tournaments
+//! window completes them; a member whose score the game did not give goes as null (N/D).
 
 pub mod api;
 pub mod autosend;
@@ -16,6 +19,7 @@ pub mod live;
 pub mod mapper;
 pub mod store;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use serde_json::{json, Map, Value as Json};
@@ -110,9 +114,10 @@ fn failure(profile: &ProfileConfig, reason: &str, retry: bool) -> ModuleResult {
 
 impl EventsModule {
     /// The search, with the game and the site handed in.
+    #[allow(clippy::too_many_arguments)]
     pub fn search(&self, profile: &ProfileConfig, feed: &mut dyn JournalSource, client: &dyn Site,
                   known_tournaments: Result<Vec<Json>, api::ApiError>, lookup: catalog::LookupFn,
-                  items: autosend::ItemLookup) -> Res<ModuleResult> {
+                  items: autosend::ItemLookup, names: &HashMap<String, String>) -> Res<ModuleResult> {
         let (site, _) = site_of(profile);
         let data_dir = self.data_dir.join("events");
         let mut collector = journal::JournalCollector::new(Some(journal::ProfileCache::new(&profile_cache_path(&data_dir))));
@@ -132,13 +137,23 @@ impl EventsModule {
             }
             Err(e) => crate::warn!("The site's catalogue is unavailable: {}", e.message),
         }
-        let mut catalogue_name = catalog::make_catalogue_name(client, &mut known, lookup);
+        let mut by_type = catalog::make_catalogue_name(client, &mut known, lookup);
+        // One game type is a family told apart by the variant (1007:1 Doomsday, 1007:14 Arachne's
+        // Swarm): the game's own name for the exact type:variant comes first, the type's as fallback.
+        let mut catalogue_name = |t: &journal::Tournament| {
+            t.tournament_key.as_deref().and_then(|k| names.get(k)).filter(|n| !n.trim().is_empty()).cloned()
+                .unwrap_or_else(|| by_type(t))
+        };
         let mut history = SentHistory::new(&site, &data_dir);
         let mut memory = SearchMemory::new(&site, &data_dir);
         let started = chrono::Local::now().naive_local();
         let days_back = (opt_f64(&self.options, "days_back", 7.0) as i64).max(1);
-        let (days, afresh) = memory.days_to_walk(days_back, started.date());
-        if afresh {
+        // A recovery walks its days whole, whatever an earlier search or the site already has.
+        let recover = self.options.get("recover").and_then(|v| v.as_bool()).unwrap_or(false);
+        let (days, afresh) = if recover { (days_back, true) } else { memory.days_to_walk(days_back, started.date()) };
+        if recover {
+            crate::info!("Recovering the tournament results of the last {} day(s).", days_back);
+        } else if afresh {
             crate::info!("The days to look back were raised to {}: walking all of them once.", days_back);
         } else if let Some(last) = memory.last_search() {
             crate::info!("Last complete search on {}: walking back {} day(s) of the {} configured.",
@@ -174,7 +189,7 @@ impl EventsModule {
         };
         collector.save_profiles();
         let summary = result?;
-        if summary.complete {
+        if summary.complete && !recover {
             memory.record(started, days_back);
         }
         crate::info!("[{}] Tournament search: {}", profile.label(), summary.text());
@@ -239,7 +254,15 @@ impl Module for EventsModule {
         };
         let known = client.known_tournaments();
         let mut items = |i: &[i128], r: &[i128]| items::lookup(i, r);
-        let result = self.search(profile, feed.as_mut(), &client, known, Box::new(catalog::lookup_tournament_name), &mut items);
+        let names: HashMap<String, String> = match live::LiveCatalog::current(&live::cache_path(&self.data_dir.join("events"))) {
+            Ok(c) => c.tournaments.iter().map(|(k, t)| (k.clone(), t.name.clone())).collect(),
+            Err(e) => {
+                crate::warn!("[{}] The game's catalogue is unavailable ({}): tournaments named by type only.", profile.label(), e);
+                HashMap::new()
+            }
+        };
+        let result = self.search(profile, feed.as_mut(), &client, known, Box::new(catalog::lookup_tournament_name), &mut items,
+                                 &names);
         drop(feed);
         // Then the game's Tournaments window: what runs now and what is about to start.
         if let Some(api) = window.game_link() {
