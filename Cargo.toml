@@ -1,6 +1,6 @@
 [package]
 name = "tb-chest-collector"
-version = "4.3.5"
+version = "4.3.6"
 edition = "2021"
 description = "Total Battle Chest Collector: collects clan chests, members, shields and tournament rankings over the game's own network"
 license = "GPL-3.0-or-later"

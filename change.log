@@ -1,3 +1,10 @@
+4.3.6 - Rankings of the world top only.
+  - A ranking that is only the game's world top (one list of 1000 players, no clanmates' card)
+    with members outside it goes with top_only: 1000. The clan site (2.7.5) then says on the
+    event that the game only gives the top 1000 and whoever is not in it has 0 points. Rankings
+    already sent that are such a list and not yet published are sent once more, for the site to
+    mark them.
+
 4.3.5 - Tournaments in divisions: every member of the clan, from every division.
   - A ranking is read by its shape, not by its message's name or position: every list of
     [[player_id], points] rows, at any depth, in any message, is a group (a division, a realm's

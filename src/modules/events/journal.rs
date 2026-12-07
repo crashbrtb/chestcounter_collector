@@ -107,6 +107,9 @@ pub struct Tournament {
     pub needs_clan: bool,
     /// Members whose score came from the clan tab of the Tournaments window.
     pub from_clan_tab: usize,
+    /// The ranking is only the game's world top of this many players (one list cut
+    /// there, no clanmates' card), and some members are not in it.
+    pub top_only: Option<usize>,
 }
 
 impl Tournament {
@@ -306,6 +309,8 @@ pub fn shape_of(message: &Value) -> String {
 /// The most players a clan has: a single group up to this size is read as the
 /// clanmates' card (`[[1, 1, rows, [], []]]`, players with 0 included).
 pub const MAX_CLAN_ROWS: usize = 100;
+/// The size the game cuts its world rankings at.
+pub const WORLD_TOP: usize = 1000;
 
 /// Player and clan ids are `realm << 32 | number`, with a realm above 0.
 pub fn is_game_id(x: i128) -> bool {
@@ -1095,6 +1100,10 @@ impl JournalCollector {
         }
         t.rows = rows.into_iter().enumerate().map(|(i, (r, _))| RankingRow { position: i + 1, ..r }).collect();
         t.conflicts = conflicts;
+        // One list of exactly the world top and nothing else: who is not in it is not in the game's answer.
+        let lists: Vec<&&Division> = divisions.iter().filter(|d| !d.card).collect();
+        t.top_only = (lists.len() == 1 && divisions.len() == 1 && lists[0].size == WORLD_TOP && t.not_found() > 0)
+            .then_some(WORLD_TOP);
     }
 
     /// Every tournament with a ranking, plus Journal entries still to be opened.
@@ -1227,6 +1236,8 @@ pub fn build_payload(t: &Tournament, name: &str, ended_at_iso: Option<&str>, cli
         "groups_read": t.groups,
         "members_without_points": t.without_points(),
         "members_not_found": t.not_found(),
+        // Only the world top came: the site says that who is not in it has 0.
+        "top_only": t.top_only,
         // A member the game gave no score for goes with no points (N/D on the site, 0 for its goals).
         "rows": t.rows.iter().map(|r| json!({
             "position": r.position, "name": crate::text::head(&r.display_name(), 60),
@@ -1583,6 +1594,7 @@ pub mod tests {
 
         let t = &col.tournaments()[0];
         assert_eq!(3, t.groups);
+        assert_eq!(None, t.top_only, "divisions, not the world top");
         assert_eq!(5, t.rows.len(), "every member, the ones without points too");
         let rows = by_id(t);
         assert_eq!((Some(3), Some(5), 899_950), (rows[&a].league_level, rows[&a].division_position, rows[&a].points));
@@ -1621,6 +1633,8 @@ pub mod tests {
     fn the_clan_tab_of_the_same_edition_completes_who_no_list_has() {
         let (mut col, [a, b, zero, me]) = capped_ranking();
         assert_eq!(3, col.tournaments()[0].not_found());
+        assert_eq!(Some(WORLD_TOP), col.tournaments()[0].top_only, "one list of the world top");
+        assert_eq!(json!(1000), build_payload(&col.tournaments()[0], "Epic", None, "t", false)["top_only"]);
         assert_eq!(vec![(1024, 1)], col.keys_to_complete());
         let ended = ENDED_AT + 600;
         col.take_clan_tab("1024:1", ended, &[(a, 899_900), (b, 1_234), (zero, 0), (pid(5, 6), 77)]);

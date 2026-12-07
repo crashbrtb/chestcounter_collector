@@ -190,7 +190,12 @@ pub fn signature(t: &Tournament) -> String {
         .map(|r| Value::Arr(vec![Value::Int(r.player_id), if r.placed { Value::Int(r.points) } else { Value::Nil },
                                  Value::Str(r.name.clone().unwrap_or_default())]))
         .collect();
-    let text = py_json(&Value::Arr(vec![Value::Str(t.result_uid.clone()), Value::Arr(rows)]), true);
+    let mut parts = vec![Value::Str(t.result_uid.clone()), Value::Arr(rows)];
+    // Only when set, so the rankings sent before it existed are not all sent again.
+    if let Some(top) = t.top_only {
+        parts.push(Value::Int(top as i128));
+    }
+    let text = py_json(&Value::Arr(parts), true);
     hex::encode(Sha1::digest(text.as_bytes()))
 }
 
