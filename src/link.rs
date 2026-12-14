@@ -65,7 +65,15 @@ const SOCKET_ATTEMPTS: usize = 3;
 // ----------------------------------------------------------------- requests
 
 pub fn build_request(route: i128, seq: i128, auth: &Value, objects: &Value, tail: &[u8]) -> Vec<u8> {
-    let mut body = tbcodec::pack(&Value::Arr(vec![Value::Int(route), Value::Int(seq), auth.clone(), Value::str("")]));
+    build_request_with(route, seq, auth, &[], objects, tail)
+}
+
+/// The same, with what the game's own header carries after the "" (since 12/2026 a
+/// 198-character token) repeated as it came.
+pub fn build_request_with(route: i128, seq: i128, auth: &Value, extra: &[Value], objects: &Value, tail: &[u8]) -> Vec<u8> {
+    let mut header = vec![Value::Int(route), Value::Int(seq), auth.clone(), Value::str("")];
+    header.extend(extra.iter().cloned());
+    let mut body = tbcodec::pack(&Value::Arr(header));
     body.extend(tbcodec::pack(objects));
     let inner = 8 + body.len();
     let mut out = Vec::with_capacity(inner + tail.len());
@@ -78,6 +86,12 @@ pub fn build_request(route: i128, seq: i128, auth: &Value, objects: &Value, tail
 
 /// (route, seq, auth, tail) of a request of the game; None for anything else.
 pub fn parse_request(data: &[u8]) -> Option<(i128, i128, Value, Vec<u8>)> {
+    parse_request_full(data).map(|(route, seq, auth, _, tail)| (route, seq, auth, tail))
+}
+
+/// (route, seq, auth, what follows the "" in the header, tail). The header had four
+/// items until 12/2026; the game now sends a fifth, a token, which has to go back.
+pub fn parse_request_full(data: &[u8]) -> Option<(i128, i128, Value, Vec<Value>, Vec<u8>)> {
     if data.len() < 8 {
         return None;
     }
@@ -88,22 +102,26 @@ pub fn parse_request(data: &[u8]) -> Option<(i128, i128, Value, Vec<u8>)> {
     }
     let header = LEUnpacker::new(data, 8).read().ok()?;
     let h = header.as_arr()?;
-    if h.len() != 4 || !h[2].is_list() {
+    if h.len() < 4 || h.len() > 8 || !h[2].is_list() {
         return None;
     }
-    Some((h[0].py_int()?, h[1].py_int()?, h[2].clone(), data[inner..].to_vec()))
+    Some((h[0].py_int()?, h[1].py_int()?, h[2].clone(), h[4..].to_vec(), data[inner..].to_vec()))
 }
 
 /// A request as Chrome reports it: its binary bodies come base64-encoded once more
 /// than the field promises, so both forms are tried.
 pub fn request_bytes(text: &[u8]) -> Option<(i128, i128, Value, Vec<u8>)> {
-    if let Some(found) = parse_request(text) {
+    request_bytes_full(text).map(|(route, seq, auth, _, tail)| (route, seq, auth, tail))
+}
+
+pub fn request_bytes_full(text: &[u8]) -> Option<(i128, i128, Value, Vec<Value>, Vec<u8>)> {
+    if let Some(found) = parse_request_full(text) {
         return Some(found);
     }
     if text.is_empty() || !text.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/' || *b == b'=') {
         return None;
     }
-    parse_request(&B64.decode(text).ok()?)
+    parse_request_full(&B64.decode(text).ok()?)
 }
 
 pub fn build_call(method: i64, call: i128, arguments: &Value) -> Vec<u8> {
@@ -244,6 +262,8 @@ type StatusFn = Arc<dyn Fn(&str) + Send + Sync>;
 struct LinkState {
     address: Option<String>,
     auth: Option<Value>,
+    /// What the game's header carries after the "": kept in memory only, like the session.
+    extra: Vec<Value>,
     tail: Vec<u8>,
     seq: i128,
     learned: bool,
@@ -296,6 +316,7 @@ impl GameLink {
                 state: Mutex::new(LinkState {
                     address: None,
                     auth: None,
+                    extra: vec![],
                     tail: vec![],
                     seq: 0,
                     learned: false,
@@ -454,7 +475,7 @@ impl GameApi for GameLink {
             let mut st = self.shared.state.lock().unwrap();
             st.seq += 1;
             let auth = st.auth.clone().unwrap_or(Value::Arr(vec![]));
-            build_request(route, st.seq, &auth, &objects, &st.tail)
+            build_request_with(route, st.seq, &auth, &st.extra, &objects, &st.tail)
         };
         let answer = self.fetch(&body, ANSWER_WAIT)?;
         answers_of(route, &answer)
@@ -466,7 +487,7 @@ impl GameApi for GameLink {
             let mut st = self.shared.state.lock().unwrap();
             st.seq += 1;
             let auth = st.auth.clone().unwrap_or(Value::Arr(vec![]));
-            build_request(route, st.seq, &auth, &objects, &[])
+            build_request_with(route, st.seq, &auth, &st.extra, &objects, &[])
         };
         let answer = self.fetch_at(RATING_URL, &body, ANSWER_WAIT)?;
         answers_of(route, &answer)
@@ -484,7 +505,7 @@ impl GameApi for GameLink {
             let mut st = self.shared.state.lock().unwrap();
             st.seq += 1;
             let auth = st.auth.clone().unwrap_or(Value::Arr(vec![]));
-            build_request(route, st.seq, &auth, &objects, &[])
+            build_request_with(route, st.seq, &auth, &st.extra, &objects, &[])
         };
         let answer = self.fetch_at(address, &body, ANSWER_WAIT)?;
         answers_of(route, &answer)
@@ -533,7 +554,7 @@ fn request_objects(body: &[u8]) -> Option<Value> {
 }
 
 fn learn(shared: &Shared, url: &str, body: &[u8]) {
-    let Some((route, seq, auth, tail)) = request_bytes(body) else { return };
+    let Some((route, seq, auth, extra, tail)) = request_bytes_full(body) else { return };
     let mut st = shared.state.lock().unwrap();
     // The page also asks other realms' servers (a clan's name in a ranking): without the
     // events' cursors, to another address. Those only say where a clan is; the session
@@ -553,6 +574,7 @@ fn learn(shared: &Shared, url: &str, body: &[u8]) {
     st.seq = st.seq.max(seq);
     st.address = Some(url.to_string());
     st.auth = Some(auth);
+    st.extra = extra;
     // A batch (route 2) carries its cursors inside; only a plain request has the tail.
     if route != tbcodec::ROUTE_BATCH && !tail.is_empty() {
         st.tail = tail;
@@ -857,6 +879,22 @@ pub mod tests {
         let mut u = LEUnpacker::new(&data, 8);
         u.read().unwrap();
         assert_eq!(Some(&Value::Int(1)), u.read().unwrap().at(0).unwrap().get("123596"));
+    }
+
+    #[test]
+    fn the_token_the_game_added_to_its_header_is_learned_and_sent_back() {
+        // Since 12/2026: [route, seq, auth, "", token(198)], sent base64-encoded.
+        let token = vec![Value::str(&"t".repeat(198))];
+        let data = build_request_with(601, 1027, &auth(), &token, &arr![], b"cursors");
+        let (route, seq, a, extra, tail) = request_bytes_full(B64.encode(&data).as_bytes()).unwrap();
+        assert_eq!((601, 1027, auth(), token.clone(), b"cursors".to_vec()), (route, seq, a, extra, tail));
+        assert_eq!(Some((601, 1027, auth(), b"cursors".to_vec())), parse_request(&data));
+
+        let link = GameLink::new(Target { host: "h".into(), port: 1, tab_id: None, url_filter: "x".into() }, None);
+        learn(&link.shared, "https://game-us42.totalbattle.com/rubens-realm282", &data);
+        let st = link.shared.state.lock().unwrap();
+        assert!(st.learned);
+        assert_eq!(token, st.extra);
     }
 
     #[test]

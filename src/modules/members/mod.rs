@@ -8,9 +8,14 @@
 //! uses) also sends the list there: every player in it becomes an active member on
 //! the site and every member not in it inactive. That is why only a complete list
 //! is ever sent. The files are written first.
+//!
+//! Each member goes with the titles they hold and their titles' history, as their
+//! profile has them; the list carries the names (in every language of the site) and
+//! the icon of those titles, and their images are sent to the site first (titles.rs).
 
 pub mod roster;
 pub mod store;
+pub mod titles;
 
 use chrono::{DateTime, Local, Utc};
 use serde_json::{json, Map, Value as Json};
@@ -23,7 +28,8 @@ use crate::link::GameApi;
 use crate::modules::events::api::{normalize_site_url, SiteClient};
 use crate::modules::{opt_bool, setting_text, Module, ModuleResult};
 use crate::tbcodec::Value;
-use roster::{Roster, RosterCollector, CLAN_RECORD_WHOLE, CLAN_ROUTE, PROFILES_PER_REQUEST, PROFILES_ROUTE};
+use roster::{Member, Roster, RosterCollector, CLAN_RECORD_WHOLE, CLAN_ROUTE, PROFILES_PER_REQUEST, PROFILES_ROUTE};
+use titles::{GameTitle, GameTitles, NoTitles, TitleCatalog, TitleSupport};
 
 pub const KEY: &str = "members";
 pub const TITLE: &str = "Clan members";
@@ -31,7 +37,7 @@ pub const DESCRIPTION: &str = "Asks the game for the clan's members and records 
                                and level, as the game sends them. Runs on the profiles it is turned on for (Accounts and \
                                profiles > Modules); the list is saved to config/module_data/members and sent to the \
                                profile's clan site, where it decides who is an active member.";
-pub const CLIENT_VERSION: &str = "1.0.0";
+pub const CLIENT_VERSION: &str = "1.1.0";
 /// The clan is asked for this many times before giving up on a list that came short.
 const ATTEMPTS: usize = 2;
 /// Where the profile's clan site is kept: with the tournament module.
@@ -65,17 +71,54 @@ pub fn site_of(profile: &ProfileConfig) -> (String, String) {
     }
 }
 
+fn iso(unix: i128) -> Option<String> {
+    DateTime::<Utc>::from_timestamp(i64::try_from(unix).ok()?, 0).map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+}
+
+/// One member as the site takes them; the titles only when the profile had some.
+fn member_json(m: &Member) -> Json {
+    let mut row = json!({"player_id": m.player_id as i64, "name": m.name, "power": m.power.map(|p| p as i64),
+                         "rank": m.rank.map(|r| r as i64), "level": m.level.map(|l| l as i64)});
+    if !m.titles.is_empty() || !m.title_history.is_empty() {
+        row["titles"] = json!(m.titles.iter().map(|(id, at)| json!({"id": *id as i64, "acquired_at": iso(*at)})).collect::<Vec<_>>());
+        row["title_history"] =
+            json!(m.title_history.iter().map(|(id, n)| json!({"id": *id as i64, "count": *n as i64})).collect::<Vec<_>>());
+    }
+    row
+}
+
+/// Every title id the members hold or held, once each.
+pub fn title_ids(roster: &Roster) -> Vec<i128> {
+    let mut ids: Vec<i128> =
+        roster.members.iter().flat_map(|m| m.titles.iter().chain(m.title_history.iter()).map(|(id, _)| *id)).collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
 /// The body of POST /api/v1/members. `read_at` travels in UTC.
 pub fn build_payload(roster: &Roster, read_at: DateTime<Local>, client_version: &str) -> Json {
+    build_payload_with_titles(roster, read_at, client_version, &[], &std::collections::HashMap::new())
+}
+
+/// The body, with what the site needs to show the titles: their names, icon and duration.
+pub fn build_payload_with_titles(roster: &Roster, read_at: DateTime<Local>, client_version: &str, titles: &[GameTitle],
+                                 icons: &std::collections::HashMap<i128, String>) -> Json {
     let clan = roster.clan.as_ref().unwrap();
-    json!({
+    let mut body = json!({
         "clan": {"id": clan.clan_id as i64, "tag": clan.tag, "name": clan.name},
         "read_at": read_at.with_timezone(&Utc).format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         "client_version": client_version,
-        "members": roster.members.iter().map(|m| json!({
-            "player_id": m.player_id as i64, "name": m.name, "power": m.power.map(|p| p as i64),
-            "rank": m.rank.map(|r| r as i64), "level": m.level.map(|l| l as i64)})).collect::<Vec<_>>(),
-    })
+        // This collector reads the titles: a member sent without them holds none.
+        "with_titles": true,
+        "members": roster.members.iter().map(member_json).collect::<Vec<_>>(),
+    });
+    if !titles.is_empty() {
+        body["titles"] = json!(titles.iter().map(|t| json!({
+            "id": t.id as i64, "key": t.key, "name": t.name(), "names": t.names,
+            "icon": icons.get(&t.id), "duration": t.duration, "in_history": t.in_history})).collect::<Vec<_>>());
+    }
+    body
 }
 
 /// The clan's record, then the profiles of its members.
@@ -117,9 +160,15 @@ fn failure(profile: &ProfileConfig, reason: &str, retry: bool) -> ModuleResult {
 }
 
 impl MembersModule {
-    /// The run, with where to save and how to reach the site handed in.
+    /// The run, with where to save and how to reach the site handed in; no titles' names or icons.
     pub fn run_with(&self, link: Option<Box<dyn GameApi>>, profile: &ProfileConfig, data_dir: &std::path::Path,
                     send: SendFn) -> Res<ModuleResult> {
+        self.run_with_titles(link, profile, data_dir, send, &NoTitles)
+    }
+
+    /// The run, with the titles' catalogue and images handed in too.
+    pub fn run_with_titles(&self, link: Option<Box<dyn GameApi>>, profile: &ProfileConfig, data_dir: &std::path::Path,
+                           send: SendFn, titles: &dyn TitleSupport) -> Res<ModuleResult> {
         crate::info!("[{}] Reading the clan's members", profile.label());
         let Some(link) = link else { return Ok(failure(profile, "could not talk to the game", true)) };
         let mut collector = RosterCollector::default();
@@ -143,6 +192,8 @@ impl MembersModule {
         let power: i128 = roster.members.iter().map(|m| m.power.unwrap_or(0)).sum();
         crate::info!("[{}] [{}] {}: {} members, total power {}. Saved to {}", profile.label(), clan.tag, clan.name,
                      roster.members.len(), thousands(power), csv_path.display());
+        let with_titles = roster.members.iter().filter(|m| !m.titles.is_empty()).count();
+        crate::info!("[{}] {} member(s) hold titles.", profile.label(), with_titles);
         let mut result = ModuleResult::ok(profile)
             .with("clan_id", json!(clan.clan_id as i64))
             .with("clan_tag", json!(clan.tag))
@@ -159,7 +210,11 @@ impl MembersModule {
                          profile.label());
             return Ok(result);
         }
-        let answer = match send(&site, &token, &build_payload(&roster, read_at, CLIENT_VERSION)) {
+        let catalogue = titles.lookup(&title_ids(&roster));
+        let icons = if catalogue.is_empty() { Default::default() } else { titles.icons(&site, &token, &catalogue) };
+        result.extra.insert("titles_named".into(), json!(catalogue.len()));
+        let payload = build_payload_with_titles(&roster, read_at, CLIENT_VERSION, &catalogue, &icons);
+        let answer = match send(&site, &token, &payload) {
             Ok(a) => a,
             Err(e) if e.status == 404 => {
                 crate::warn!("[{}] The site {} does not receive member lists yet (update the site): the list was saved \
@@ -181,6 +236,13 @@ impl MembersModule {
             let names: Vec<String> = ambiguous.iter().map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).collect();
             crate::warn!("[{}] Not matched on the site, because more than one member without a game id has the same name: \
                           {}. Set the game id of the right one on the site.", profile.label(), names.join(", "));
+        }
+        if let Some(t) = answer.get("titles").filter(|t| t.is_object()) {
+            let n = |k: &str| t.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
+            crate::info!("[{}] Titles on the site: {} member(s) with titles, {} title(s) newly acquired.", profile.label(),
+                         n("members_with_titles"), n("acquired"));
+        } else if with_titles > 0 {
+            crate::info!("[{}] The site {} does not keep the players' titles yet (update the site).", profile.label(), site);
         }
         result.extra.insert("sent".into(), json!(true));
         result.extra.insert("site".into(), json!(site));
@@ -221,7 +283,9 @@ impl Module for MembersModule {
     }
     fn run_for_profile(&self, window: &dyn Window, profile: &ProfileConfig) -> Res<ModuleResult> {
         let send = |site: &str, token: &str, payload: &Json| SiteClient::new(site, token, CLIENT_VERSION).send_members(payload);
-        self.run_with(window.game_link(), profile, &crate::paths::module_data_dir().join("members"), &send)
+        let data_dir = crate::paths::module_data_dir().join("members");
+        let titles = GameTitles { catalog: TitleCatalog::new(&data_dir.join("game_titles.json")), client_version: CLIENT_VERSION.into() };
+        self.run_with_titles(window.game_link(), profile, &data_dir, &send, &titles)
     }
 }
 

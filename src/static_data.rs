@@ -29,22 +29,35 @@ fn json_of(bytes: &[u8]) -> Result<Json, String> {
 
 /// The production hashes of the static files named in `files`, plus the `.mo` of en_US.
 pub fn fetch_cdn_version(files: &[&str]) -> Result<Map<String, Json>, String> {
+    fetch_cdn_version_in(files, &[LOCALE])
+}
+
+/// The production hashes of the static files named in `files`, plus the `.mo` of each of
+/// `locales` (keyed by the locale, `pt_BR`); a locale the game does not translate to is left out,
+/// en_US is required.
+pub fn fetch_cdn_version_in(files: &[&str], locales: &[&str]) -> Result<Map<String, Json>, String> {
     let cfg = json_of(&fetch(VERSIONS_URL)?)?;
     let cfg = &cfg["result"]["config"];
     let catalog_version = cfg["client_translations_catalog_version"].as_str().ok_or("no translations catalog version")?;
     let production = &cfg["client_static_version"]["production"];
     let catalog = json_of(&fetch(&format!("{}/{}", TRANSLATIONS_CDN_URL, catalog_version))?)?;
-    let md5 = catalog["files"]
-        .as_array()
-        .and_then(|f| f.iter().find(|i| i["name"] == LOCALE))
-        .and_then(|i| i["md5"].as_str())
-        .ok_or("no en_US translation in the catalog")?;
+    let md5_of = |locale: &str| {
+        catalog["files"].as_array().and_then(|f| f.iter().find(|i| i["name"] == locale)).and_then(|i| i["md5"].as_str())
+    };
     let mut version = Map::new();
     for file in files {
         let hash = production[*file].as_str().ok_or_else(|| format!("no '{}' in the static version", file))?;
         version.insert(file.to_string(), Json::String(hash.to_string()));
     }
-    version.insert(LOCALE.into(), Json::String(md5.to_string()));
+    for locale in locales {
+        match md5_of(locale) {
+            Some(md5) => {
+                version.insert(locale.to_string(), Json::String(md5.to_string()));
+            }
+            None if *locale == LOCALE => return Err("no en_US translation in the catalog".into()),
+            None => {}
+        }
+    }
     Ok(version)
 }
 

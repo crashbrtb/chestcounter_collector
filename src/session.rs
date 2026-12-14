@@ -520,13 +520,48 @@ pub const SWITCH_JS: &str = r#"
       ? window.app.config.site_url.replace(/\/$/, "")
       : "https://totalbattle.com";
     const origin = siteUrl.startsWith("http") ? siteUrl : "https:" + siteUrl;
-    let switchUrl = origin + "/login/bytokenoauth/?token=" + encodeURIComponent(target.token);
-    if (target.suid) {
-      switchUrl += "&suid=" + encodeURIComponent(target.suid);
+    // As the game does it (measured 10/12/2026): the token goes in a form POSTed into a
+    // hidden iframe, which sets the session cookie, then the page reloads. A GET with
+    // the token in the address is now answered 403.
+    const frameName = "tbc-switch-" + Date.now();
+    const frame = document.createElement("iframe");
+    frame.name = frameName;
+    frame.style.display = "none";
+    document.body.appendChild(frame);
+    const form = document.createElement("form");
+    form.method = "POST";
+    form.action = origin + "/login/bytokenoauth/";
+    form.target = frameName;
+    form.style.display = "none";
+    for (const [name, value] of [["suid", target.suid || ""], ["token", target.token]]) {
+      const input = document.createElement("input");
+      input.type = "hidden";
+      input.name = name;
+      input.value = value;
+      form.appendChild(input);
     }
-    // Without it the page expects to be a child of the game's and stays blank in the tab.
-    switchUrl += "&state=switchAccount";
-    setTimeout(() => { window.location.href = switchUrl; }, 50);
+    document.body.appendChild(form);
+    const loaded = new Promise(resolve => {
+      frame.addEventListener("load", () => resolve(true), {once: true});
+      setTimeout(() => resolve(false), 20000);
+    });
+    form.submit();
+    const answered = await loaded;
+    let refused = "";
+    try {
+      const text = (frame.contentDocument && frame.contentDocument.body ? frame.contentDocument.body.innerText : "") || "";
+      if (/403|forbidden|denied|error/i.test(text.slice(0, 300))) refused = text.replace(/\s+/g, " ").slice(0, 80);
+    } catch (err) {}
+    form.remove();
+    if (!answered) {
+      frame.remove();
+      return "switch_no_answer";
+    }
+    if (refused) {
+      frame.remove();
+      return "switch_refused: " + refused;
+    }
+    setTimeout(() => { window.location.href = origin + location.pathname; }, 50);
     return "going:" + playerId;
   })();
 })()
@@ -816,8 +851,10 @@ mod tests {
     }
 
     #[test]
-    fn the_login_page_is_told_it_opens_in_the_tab_itself() {
-        assert!(SWITCH_JS.contains("\"&state=switchAccount\""));
+    fn the_token_is_posted_into_a_hidden_frame_never_put_in_an_address() {
+        assert!(SWITCH_JS.contains("form.method = \"POST\""));
+        assert!(SWITCH_JS.contains("form.target = frameName"));
+        assert!(!SWITCH_JS.contains("?token="));
         assert!(switch_js("Crash \"BR\"").contains(r#"const targetName = "Crash \"BR\"";"#));
     }
 

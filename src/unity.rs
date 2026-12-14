@@ -7,7 +7,8 @@
 //!    (`banner_ragnarok_clan_event_708x123`, `fangs_coin_72`...) to the file that holds it:
 //!    `"I" u8 + 6 bytes, then [u32 len][name][u32 flags][16 bytes][16 bytes file id][u32 n][n x (u32 len, bundle)]`;
 //! 3. the file (`assets-unity.totalbattle.dev/webgl/<file id>`) is a UnityFS bundle (2019.4,
-//!    LZ4) with one Texture2D in RGBA32, stored bottom row first.
+//!    LZ4) with one Texture2D, stored bottom row first: RGBA32 mostly, RGB565 for some
+//!    icons (the Secutor's `title_ladder_2_72`, measured 13/12/2026), RGB24 and ARGB32 taken too.
 //!
 //! The CDN refuses a request that does not say it is a browser.
 
@@ -16,7 +17,37 @@ use std::collections::HashMap;
 pub const VERSIONS_URL: &str = "https://versions.totalbattle.com/config";
 pub const ASSETS_URL: &str = "https://assets-unity.totalbattle.dev/webgl";
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36";
+const TEXTURE_RGB24: u32 = 3;
 const TEXTURE_RGBA32: u32 = 4;
+const TEXTURE_ARGB32: u32 = 5;
+const TEXTURE_RGB565: u32 = 7;
+
+/// Bytes per pixel of the uncompressed formats read; None for any other.
+fn bytes_per_pixel(format: u32) -> Option<usize> {
+    match format {
+        TEXTURE_RGBA32 | TEXTURE_ARGB32 => Some(4),
+        TEXTURE_RGB24 => Some(3),
+        TEXTURE_RGB565 => Some(2),
+        _ => None,
+    }
+}
+
+/// Pixels of `format` as RGBA32, in the same order.
+fn to_rgba(format: u32, raw: &[u8]) -> Vec<u8> {
+    match format {
+        TEXTURE_RGB24 => raw.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
+        TEXTURE_ARGB32 => raw.chunks_exact(4).flat_map(|p| [p[1], p[2], p[3], p[0]]).collect(),
+        TEXTURE_RGB565 => raw
+            .chunks_exact(2)
+            .flat_map(|p| {
+                let v = u16::from_le_bytes([p[0], p[1]]);
+                let (r, g, b) = ((v >> 11) & 0x1f, (v >> 5) & 0x3f, v & 0x1f);
+                [((r * 527 + 23) >> 6) as u8, ((g * 259 + 33) >> 6) as u8, ((b * 527 + 23) >> 6) as u8, 255]
+            })
+            .collect(),
+        _ => raw.to_vec(),
+    }
+}
 
 pub fn fetch(url: &str) -> Result<Vec<u8>, String> {
     crate::http::ensure_crypto();
@@ -140,7 +171,7 @@ pub fn unpack_bundle(d: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     Ok(out)
 }
 
-/// The RGBA32 texture of a bundle: (width, height, pixels top row first).
+/// The texture of a bundle as RGBA32: (width, height, pixels top row first).
 pub fn texture_of(files: &[(String, Vec<u8>)]) -> Result<(u32, u32, Vec<u8>), String> {
     let (_, main) = files.iter().find(|(p, _)| !p.ends_with(".resS")).ok_or("no serialized file in the bundle")?;
     let stream = files.iter().find(|(p, _)| p.ends_with(".resS")).map(|(_, b)| b.as_slice());
@@ -150,14 +181,15 @@ pub fn texture_of(files: &[(String, Vec<u8>)]) -> Result<(u32, u32, Vec<u8>), St
     let mut i = 0;
     while i + 16 <= main.len() {
         if let (Some(w), Some(h), Some(size), Some(format)) = (le(i), le(i + 4), le(i + 8), le(i + 12)) {
-            if (1..=4096).contains(&w) && (1..=4096).contains(&h) && format == TEXTURE_RGBA32 && size as u64 == w as u64 * h as u64 * 4 {
-                at = Some((i, w, h, size as usize));
+            let bpp = bytes_per_pixel(format);
+            if (1..=4096).contains(&w) && (1..=4096).contains(&h) && bpp.map(|b| size as u64 == w as u64 * h as u64 * b as u64) == Some(true) {
+                at = Some((i, w, h, size as usize, format));
                 break;
             }
         }
         i += 4;
     }
-    let (start, w, h, size) = at.ok_or("no RGBA32 texture in the bundle")?;
+    let (start, w, h, size, format) = at.ok_or("no texture in a format read (RGBA32, ARGB32, RGB24, RGB565) in the bundle")?;
     // Then, a few fields on: the image data (size + bytes), or 0 and a stream into the .resS file.
     let mut j = start + 16;
     let mut pixels = None;
@@ -182,7 +214,7 @@ pub fn texture_of(files: &[(String, Vec<u8>)]) -> Result<(u32, u32, Vec<u8>), St
         }
         j += 4;
     }
-    let raw = pixels.ok_or("the texture's pixels were not found")?;
+    let raw = to_rgba(format, &pixels.ok_or("the texture's pixels were not found")?);
     let row = w as usize * 4;
     let mut flipped = Vec::with_capacity(raw.len());
     for y in (0..h as usize).rev() {
@@ -276,5 +308,20 @@ mod tests {
         assert_eq!((2, 2), (w, h));
         assert_eq!(&top, &rgba[..8]);
         assert!(png_of(w, h, &rgba).unwrap().starts_with(b"\x89PNG"));
+    }
+
+    #[test]
+    fn an_rgb565_texture_comes_out_as_rgba() {
+        // The Secutor's icon is in RGB565: 2 bytes a pixel, no alpha.
+        let mut main = vec![0u8; 12];
+        for v in [1u32, 2, 4, 7, 1, 0, 0, 0] {
+            main.extend(v.to_le_bytes());
+        }
+        main.extend(4u32.to_le_bytes());
+        main.extend(0xF800u16.to_le_bytes()); // bottom: red
+        main.extend(0x07E0u16.to_le_bytes()); // top: green
+        let (w, h, rgba) = texture_of(&[("CAB-x".to_string(), main)]).unwrap();
+        assert_eq!((1, 2), (w, h));
+        assert_eq!(vec![0, 255, 0, 255, 255, 0, 0, 255], rgba);
     }
 }

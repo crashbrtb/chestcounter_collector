@@ -281,3 +281,168 @@ fn a_site_from_before_this_api_or_the_switch_off_leaves_only_the_files() {
     half.modules.insert("events".into(), json!({"site_url": "https://clan-a.example.com"}));
     assert_eq!((String::new(), String::new()), site_of(&half), "a site address without its token is no site at all");
 }
+
+// ------------------------------------------------------------- the titles
+
+/// Crash BR's profile as the game sent it on 13/12/2026: Senator, Flame Keeper, Light Keeper,
+/// Forge Master and Secutor level 9 held, and how many times each title was obtained.
+fn titled_row() -> Value {
+    arr![arr![485331363759i64], "gpgs2:1", "Crash BR", "", 9, 176, 10000052, 418, 45, 25, 1577379755i64, arr![CLAN_ID],
+         1966850, "LPL", 0, arr![282, 643, 545], arr![485390815746i64], 1521500, 78959676,
+         arr![arr![2, 1797094938i64], arr![204, 1794620054i64], arr![206, 1795107653i64], arr![222, 1795629603i64],
+              arr![377, 1797181293i64]],
+         arr![arr![2, 65], arr![204, 1], arr![160, 525], arr![377, 1]], "", arr![0]]
+}
+
+#[test]
+fn a_profile_row_gives_the_titles_held_and_their_history() {
+    let m = parse_profile_row(&titled_row()).unwrap();
+    assert_eq!(vec![(2, 1797094938), (204, 1794620054), (206, 1795107653), (222, 1795629603), (377, 1797181293)], m.titles);
+    assert_eq!(vec![(2, 65), (204, 1), (160, 525), (377, 1)], m.title_history);
+    // A row from before the titles, or with something else there, has none.
+    let plain = parse_profile_row(&profile_row(644245120340, CLAN_ID)).unwrap();
+    assert!(plain.titles.is_empty() && plain.title_history.is_empty());
+    let mut odd = titled_row().as_arr().unwrap().clone();
+    odd[19] = arr![arr!["x", 1], 7];
+    assert!(parse_profile_row(&Value::Arr(odd)).unwrap().titles.is_empty());
+}
+
+fn senator() -> titles::GameTitle {
+    titles::GameTitle {
+        id: 2,
+        key: "n0013".into(),
+        names: [("en_US".to_string(), "Senator".to_string()), ("pt_BR".to_string(), "Senador".to_string())].into_iter().collect(),
+        icons: vec!["senator_50".into(), "bonus_senator_72".into(), "senator_28".into()],
+        duration: 0,
+        in_history: true,
+    }
+}
+
+#[test]
+fn the_list_carries_each_members_titles_and_what_they_are() {
+    let mut roster = full().roster();
+    roster.members[0].titles = vec![(2, 1797094938)];
+    roster.members[0].title_history = vec![(2, 65), (160, 525)];
+    assert_eq!(vec![2, 160], title_ids(&roster));
+    let at = chrono::Local::now();
+    let icons: std::collections::HashMap<i128, String> = [(2, "senator_50".to_string())].into_iter().collect();
+    let body = build_payload_with_titles(&roster, at, CLIENT_VERSION, &[senator()], &icons);
+    assert_eq!(json!([{"id": 2, "acquired_at": "2026-12-12T17:02:18Z"}]), body["members"][0]["titles"]);
+    assert_eq!(json!([{"id": 2, "count": 65}, {"id": 160, "count": 525}]), body["members"][0]["title_history"]);
+    assert!(body["members"][1].get("titles").is_none(), "a member without titles goes as before");
+    assert_eq!(json!([{"id": 2, "key": "n0013", "name": "Senator", "names": {"en_US": "Senator", "pt_BR": "Senador"},
+                       "icon": "senator_50", "duration": 0, "in_history": true}]), body["titles"]);
+    assert!(build_payload(&roster, at, CLIENT_VERSION).get("titles").is_none());
+}
+
+#[test]
+fn an_icon_is_the_first_the_cdn_has_and_is_sent_only_when_the_site_lacks_it() {
+    let mut flame = senator();
+    flame.id = 204;
+    flame.icons = vec!["title_armageddon_2_28".into(), "title_armageddon_2_72".into()];
+    let mut broken = senator();
+    broken.id = 377;
+    broken.icons = vec!["title_ladder_2_72".into()];
+    let files: std::collections::HashMap<&str, &str> =
+        [("senator_50", "f1"), ("title_armageddon_2_72", "f2"), ("title_ladder_2_72", "f3")].into_iter().collect();
+    let have = json!({"senator_50": "f1"}).as_object().unwrap().clone();
+    let mut read: Vec<String> = vec![];
+    let (chosen, fresh) = titles::choose_icons(&[senator(), flame, broken], &have, &|n| files.get(n).map(|f| f.to_string()),
+                                               &mut |n| {
+                                                   read.push(n.to_string());
+                                                   if n == "title_ladder_2_72" { Err("no texture".into()) } else { Ok((files[n].to_string(), vec![1, 2])) }
+                                               });
+    assert_eq!(Some(&"senator_50".to_string()), chosen.get(&2), "the site has it as it is: not read again");
+    assert_eq!(Some(&"title_armageddon_2_72".to_string()), chosen.get(&204), "the small icon is not in the CDN");
+    assert_eq!(None, chosen.get(&377), "no image could be read");
+    assert_eq!(vec!["title_armageddon_2_72", "title_ladder_2_72"], read);
+    assert_eq!(1, fresh.len());
+    assert_eq!(json!({"name": "title_armageddon_2_72", "file_id": "f2", "png": "AQI="}), fresh[0]);
+}
+
+#[test]
+fn the_titles_catalogue_is_downloaded_again_only_for_a_new_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("game_titles.json");
+    let downloads = Arc::new(Mutex::new(0));
+    let build = Arc::new(Mutex::new("b1".to_string()));
+    let catalog = || {
+        let (d, b) = (downloads.clone(), build.clone());
+        titles::TitleCatalog::with_fetchers(&path,
+            Box::new(move || Ok(json!({"strings": b.lock().unwrap().clone()}).as_object().unwrap().clone())),
+            Box::new(move |_| {
+                *d.lock().unwrap() += 1;
+                Ok([(2, senator())].into_iter().collect())
+            }))
+    };
+    assert_eq!("Senador", catalog().titles().unwrap()[&2].names["pt_BR"]);
+    assert_eq!(senator(), catalog().titles().unwrap()[&2]);
+    assert_eq!(1, *downloads.lock().unwrap(), "the same build comes from the file");
+    *build.lock().unwrap() = "b2".into();
+    catalog().titles().unwrap();
+    assert_eq!(2, *downloads.lock().unwrap());
+    // The CDN down: the file still serves.
+    let offline = titles::TitleCatalog::with_fetchers(&path, Box::new(|| Err("offline".into())), Box::new(|_| Err("offline".into())));
+    assert_eq!(senator(), offline.titles().unwrap()[&2]);
+}
+
+struct FakeTitles {
+    asked: RefCell<Vec<Vec<i128>>>,
+}
+
+impl titles::TitleSupport for FakeTitles {
+    fn lookup(&self, ids: &[i128]) -> Vec<titles::GameTitle> {
+        self.asked.borrow_mut().push(ids.to_vec());
+        ids.iter().filter(|i| **i == 2).map(|_| senator()).collect()
+    }
+    fn icons(&self, site: &str, _token: &str, titles: &[titles::GameTitle]) -> std::collections::HashMap<i128, String> {
+        assert_eq!("https://clan-a.example.com", site);
+        titles.iter().map(|t| (t.id, t.icons[0].clone())).collect()
+    }
+}
+
+/// A clan where the first member is Crash BR, with his titles.
+#[derive(Clone)]
+struct TitledGame(ClanGame);
+
+impl GameApi for TitledGame {
+    fn player_id(&self) -> Option<i128> {
+        Some(1)
+    }
+    fn call(&self, route: i128, objects: Value) -> Res<Vec<Frame>> {
+        let mut frames = self.0.call(route, objects)?;
+        if route == PROFILES_ROUTE {
+            let mut rows = frames[0].objects[0].at(0).unwrap().as_arr().unwrap().clone();
+            if let Some(first) = rows.iter_mut().find(|r| r.at(0) == Some(&arr![644245120340i64])) {
+                let mut t = titled_row().as_arr().unwrap().clone();
+                t[0] = arr![644245120340i64];
+                t[2] = Value::str("Alok BR");
+                *first = Value::Arr(t);
+            }
+            frames[0].objects = vec![Value::Arr(vec![Value::Arr(rows)])];
+        }
+        Ok(frames)
+    }
+}
+
+#[test]
+fn the_titles_go_to_the_site_with_their_names_and_icons() {
+    let dir = tempfile::tempdir().unwrap();
+    let sent: RefCell<Vec<Json>> = RefCell::new(vec![]);
+    let send = |_s: &str, _t: &str, p: &Json| -> Result<Json, ApiError> {
+        sent.borrow_mut().push(p.clone());
+        Ok(json!({"members": {}, "active_members": 5, "titles": {"members_with_titles": 1, "acquired": 5}}))
+    };
+    let fake = FakeTitles { asked: RefCell::new(vec![]) };
+    let r = module(true)
+        .run_with_titles(Some(Box::new(TitledGame(ClanGame::new(vec![ids()])))), &alpha(true), dir.path(), &send, &fake)
+        .unwrap();
+    assert!(r.success, "{:?}", r);
+    assert_eq!(vec![vec![2, 160, 204, 206, 222, 377]], *fake.asked.borrow());
+    let payload = &sent.borrow()[0];
+    assert_eq!(5, payload["members"][0]["titles"].as_array().unwrap().len());
+    assert_eq!("senator_50", payload["titles"][0]["icon"]);
+    assert_eq!(json!(1), r.extra["titles_named"]);
+    // Kept in the files too.
+    assert_eq!(json!([2, 1797094938i64]), saved(dir.path()).unwrap()["members"][0]["titles"][0]);
+}

@@ -7,7 +7,11 @@
 //!   repeats while the window is open, the membership comes empty: only one that has
 //!   rows counts.
 //! - The members' profiles (route 402): rows `[[player_id], account, name, country,
-//!   ..., level at [7], ..., power at [10], [clan_id] at [11], ..., [kingdom, x, y] at [15]]`.
+//!   ..., level at [7], ..., power at [10], [clan_id] at [11], ..., [kingdom, x, y] at [15], ...,
+//!   titles at [19], titles' history at [20]]`. The titles the player holds now are
+//!   `[[title_id, acquired_at], ...]` (unix seconds); the history is `[[title_id, times], ...]`,
+//!   how many times each title was obtained (measured on 13/12/2026: Crash BR, 5 titles held,
+//!   Senator 65 times). The titles' names and icons are in the game's static data (titles.rs).
 //!
 //! A roster is complete when every id of the membership has a profile.
 
@@ -42,6 +46,10 @@ pub struct Member {
     pub level: Option<i128>,
     pub coordinates: Option<(i128, i128, i128)>,
     pub clan_id: Option<i128>,
+    /// (title id, when it was acquired in unix seconds): the titles held now.
+    pub titles: Vec<(i128, i128)>,
+    /// (title id, how many times it was obtained).
+    pub title_history: Vec<(i128, i128)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -75,6 +83,21 @@ fn id(v: &Value) -> Option<i128> {
     v.as_arr()?.first()?.strict_int()
 }
 
+/// `[[a, b], ...]` -> [(a, b)]; anything else in the list is skipped.
+fn int_pairs(v: Option<&Value>) -> Vec<(i128, i128)> {
+    v.and_then(|v| v.as_arr())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|p| {
+                    let p = p.as_arr()?;
+                    Some((p.first()?.strict_int()?, p.get(1)?.strict_int()?))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub fn parse_profile_row(row: &Value) -> Option<Member> {
     let r = row.as_arr()?;
     if r.len() <= 11 {
@@ -96,6 +119,8 @@ pub fn parse_profile_row(row: &Value) -> Option<Member> {
         level: r[7].strict_int(),
         coordinates,
         clan_id: id(&r[11]),
+        titles: int_pairs(r.get(19)),
+        title_history: int_pairs(r.get(20)),
     })
 }
 

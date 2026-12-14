@@ -27,6 +27,8 @@ pub mod runner;
 pub mod schedule;
 pub mod session;
 pub mod static_data;
+pub mod switch_probe;
+pub mod title_probe;
 pub mod task_scheduler;
 pub mod tbcodec;
 pub mod text;

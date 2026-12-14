@@ -1,3 +1,29 @@
+4.3.8 - Players' titles.
+  - The Clan members module reads the titles each member holds (Senator, Flame Keeper, Light
+    Keeper, Forge Master, Secutor...) and how many times they obtained each one: both come in the
+    member's profile (route 402, items 19 and 20). They are saved with the list and sent to the
+    clan site with it (with_titles).
+  - What each title is comes from the game's static data (Table 29): its name in the 11 languages
+    of the site, its icon and how long it lasts; kept in config/module_data/members/game_titles.json
+    and downloaded again only when the game publishes a new build. The icons are sent to the site
+    as the game's images (POST /game-images), the ones it already has skipped.
+  - The game's images also come in RGB565, RGB24 and ARGB32, not only RGBA32 (the Secutor's icon is
+    in RGB565).
+  - Tools: 'tbcollector title-probe [--account A] [--players ID,ID] [--seconds N]' writes the
+    players' profiles item by item and the game's traffic while a person opens the titles.
+
+4.3.7 - Profile switch fixed for the game's new login and request format.
+  - The switch to another profile now does what the game does: the profile's token is POSTed in a
+    form into a hidden frame, then the page reloads. The game answers 403 to the old way (the token
+    in the address). A refusal or no answer in 20s is said at once (switch_refused,
+    switch_no_answer) instead of waiting 180s.
+  - The game's requests now carry a fifth item in their header, a token. The network link learns
+    it and sends it back; without it the link saw no request of the game ("The game sent no
+    request in 15s") and nothing could be read or opened.
+  - Tools: 'tbcollector switch-probe' records what the game does while a person switches profile by
+    hand (tokens and cookies masked); 'tbcollector switch-test --account A [--profile P]' switches
+    the open window to a profile as a run does, and nothing else.
+
 4.3.6 - Rankings of the world top only.
   - A ranking that is only the game's world top (one list of 1000 players, no clanmates' card)
     with members outside it goes with top_only: 1000. The clan site (2.7.5) then says on the

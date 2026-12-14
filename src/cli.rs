@@ -67,7 +67,7 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
             "--keep-open" => a.keep_open = true,
             "-h" | "--help" => a.help = true,
             "-V" | "--version" => a.version = true,
-            "fix-chest-types" | "audit-chest-types" | "diagnose" | "journal-dump" | "live-tournaments" | "tournament-csv" | "rating-probe" => {
+            "fix-chest-types" | "audit-chest-types" | "diagnose" | "journal-dump" | "live-tournaments" | "tournament-csv" | "rating-probe" | "switch-probe" | "switch-test" | "title-probe" => {
                 a.tool = Some(arg.to_string());
                 a.rest = args[i + 1..].to_vec();
                 return Ok(a);
@@ -97,6 +97,11 @@ Usage:
   tbcollector live-tournaments [--account A]  write the game's Tournaments window to a file (reads only)
   tbcollector tournament-csv [--account A] [--profile P] [--days N] [--out F]  test: every tournament of the last
                               days, every clan member, to a CSV; N/D where no score was found (reads only)
+  tbcollector switch-probe [--account A] [--seconds N]  record what the game does while a person switches
+                              profile by hand; secrets masked (Enter stops)
+  tbcollector title-probe [--account A] [--players ID,ID] [--seconds N]  record where the game keeps the players' titles
+  tbcollector switch-test [--account A] [--profile P]  switch the open window to a profile, as a run does,
+                              and nothing else
 
 Exit codes: 0 done, 1 failures, 2 configuration issue, 3 cancelled.";
 

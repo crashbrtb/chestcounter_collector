@@ -30,9 +30,15 @@ fn rows(roster: &Roster) -> Vec<Json> {
                 Some((k, x, y)) => (json!(k as i64), json!(x as i64), json!(y as i64)),
                 None => (Json::Null, Json::Null, Json::Null),
             };
-            json!({"player_id": m.player_id as i64, "name": m.name, "power": m.power.map(|p| p as i64),
+            let mut row = json!({"player_id": m.player_id as i64, "name": m.name, "power": m.power.map(|p| p as i64),
                    "rank": m.rank.map(|r| r as i64), "rank_name": rank_name(m.rank), "level": m.level.map(|l| l as i64),
-                   "kingdom": k, "x": x, "y": y})
+                   "kingdom": k, "x": x, "y": y});
+            // [[title id, acquired at (unix)]] and [[title id, times obtained]], when the profile has them.
+            if !m.titles.is_empty() || !m.title_history.is_empty() {
+                row["titles"] = json!(m.titles.iter().map(|(id, at)| json!([*id as i64, *at as i64])).collect::<Vec<_>>());
+                row["title_history"] = json!(m.title_history.iter().map(|(id, n)| json!([*id as i64, *n as i64])).collect::<Vec<_>>());
+            }
+            row
         })
         .collect()
 }
